@@ -39,6 +39,8 @@ common/extensions/
 │                          #   → 烧卡停在文字控制台，187 实测；幂等，非桌面镜像自动跳过）
 ├── bluetooth-autoconnect.sh # 开机自动回连 A2DP/HFP 蓝牙音频（BlueZ 默认不主动连，188 板冷启动实测）
 ├── ntp-boot-sync.sh       # 开机强制 NTP 校时（无 RTC 电池的板子上电时间归零，渐进同步不够）
+├── cn-timezone.sh         # 出厂中国时区（默认 Asia/Shanghai，可用 CN_TZ 覆盖；不挑板/不挑桌面/
+                           #   不限 vendor 内核，补上中文桌面扩展够不着的无头与 minimal 镜像）
 ├── audio-friendly-names.sh # 声卡友好命名：桌面镜像开机生成 udev + WirePlumber 规则（并补装 libcanberra-pulse，否则设置里的扬声器测试静默没声；HDMI-0/HDMI-1/
 │                          #   DP/耳机 不再全叫 "Built-in Audio"；udev 的 SOUND_DESCRIPTION 只有
 │                          #   PulseAudio 读，PipeWire 必须走 WirePlumber，且 0.4 Lua / 0.5 SPA-JSON
@@ -84,7 +86,7 @@ Actions 页面四个入口：
 
 组装后的参数串会在运行日志的「构建摘要」步骤里打印，便于核对。**架构守卫**会在构建前拦掉不可能的搭配（如 armhf 板选 `gnome`），直接给出可选清单而不是等到装包阶段才失败。
 
-免费 runner 单次构建约 1.5–3 小时（限 6 小时）；构建前自动清理 runner 磁盘腾出 ~50GB。构建统一带 `DOWNLOAD_MIRROR=china`（国内镜像源）。
+免费 runner 单次构建约 1.5–3 小时（限 6 小时）；构建前自动清理 runner 磁盘腾出 ~50GB。构建统一带 `DOWNLOAD_MIRROR=china`（国内镜像源，上游会据此把 Debian 指向清华 `mirrors.tuna.tsinghua.edu.cn/debian`、Ubuntu 非 amd64 指向 `…/ubuntu-ports`）——**2026-11-29 起才是真的**：此前这句话只写在文档里，四个 workflow 的 `compile.sh` 调用块一个都没传这个参数，全部补齐（`build-image.yml` / `build-wayland.yml` / `build-x11.yml` / `build-all.yml`）。
 
 ### 镜像发布（GitHub Releases）
 
@@ -106,8 +108,8 @@ Actions 页面四个入口：
 
 | Workflow | 文件 | 固定策略 | 典型用法 |
 |---|---|---|---|
-| Build Armbian Image (单板) | `build-image.yml` | 全部可调（标准版） | 通用构建 |
-| Build All Boards (矩阵) | `build-all.yml` | 各板 `build.env`；桌面向一律 `DESKTOP_TIER=minimal`（6h 预算下省装包时间）并自动追加 `desktop-dm` | 批量出图 |
+| Build Armbian Image (单板) | `build-image.yml` | 全部可调（标准版）；2026-11-29 起同样提供 `user_name`/`user_password`/`root_password`/`user_groups`/`sudo_nopasswd`/`desktop_autologin` 六项，并自动追加 `cn-timezone` + `ntp-boot-sync`（`default-user` 按凭据非空追加）；**不带播放器硬解栈**，出的是纯 armbian 镜像 | 通用构建、server/NAS 镜像 |
+| Build All Boards (矩阵) | `build-all.yml` | 各板 `build.env`；桌面向一律 `DESKTOP_TIER=minimal`（6h 预算下省装包时间）并自动追加 `desktop-dm`；无头向同样追加 `cn-timezone` + `ntp-boot-sync` | 批量出图 |
 | **Build Armbian Image (X11 定制版)** | `build-x11.yml` | 桌面强制 X11（xfce/cinnamon/mate/lxqt/i3-wm）+ `rkmpp-mpv`（mpv/ffmpeg-rockchip 零拷贝，默认会话模式）+ `chromium-rkmpp` + gdm3 `WaylandEnable=false` | neardi-lz200 / trixie 这类已验证的 X11 硬解板 |
 | **Build Armbian Image (Wayland 定制版)** | `build-wayland.yml` | 桌面强制 Wayland（gnome/kde-plasma/budgie）+ `chromium-rkmpp`（rockchip-multimedia PPA + pin1002，出厂即 +rkmpp 版）+ gdm3 `WaylandEnable=true`；**同时启用 `rkmpp-mpv`**，但经 `.rkmpp-mpv.env` 声明 `RKMPP_MPV_SESSION=wayland`，扩展据此不写 `WaylandEnable=false` | h96s / noble 这类 Wayland 板 |
 
@@ -117,7 +119,7 @@ Actions 页面四个入口：
 > （GNOME/GDM 只认这个，不认 `/etc/default/locale` —— 187 实测「系统中文、桌面英文」的根因）。
 > 要纯英文镜像时把 `chinese` 取消勾选即可。
 
-两者都额外提供**默认用户设置**（由公共扩展 `common/extensions/default-user.sh` 在构建期 chroot 内落盘，不依赖首启 rc.local 时序）：
+三个 workflow（标准版 + 两个定制版）都提供**默认用户设置**（2026-11-29 起标准版补齐；由公共扩展 `common/extensions/default-user.sh` 在构建期 chroot 内落盘，不依赖首启 rc.local 时序）：
 
 | 输入 | 默认 | 说明 |
 |---|---|---|
@@ -126,7 +128,12 @@ Actions 页面四个入口：
 | `root_password` | `123456789` | 留空=不改 root 密码；可**单独**填写（用户名留空即「只设 root 口令」） |
 | `user_groups` | `sudo,adm,audio,video,plugdev,netdev,render,input,dialout,cdrom` | rootfs 里不存在的组自动跳过 |
 | `sudo_nopasswd` | `true` | 写入 `/etc/sudoers.d/90-<user>`（`visudo -cf` 校验失败会自动删除） |
-| `desktop_autologin` | `true` | lightdm / gdm3 / sddm 均支持；烧卡开机直接进桌面。⚠️ gdm3 + Wayland 落的是 `TimedLoginEnable/TimedLogin/TimedLoginDelay=0`（不是 `AutomaticLogin*`）：后者下 GDM 会把 tty1 的原 display 改跑 greeter 且永不回收，两个合成器共占 card0 → gnome-shell 刷 `Page flip failed`（207 板 lz120 实锤，见 `default-user.sh` gdm3 分支注释）|
+| `desktop_autologin` | `true` | lightdm / gdm3 / sddm 均支持；烧卡开机直接进桌面。⚠️ gdm3 + Wayland 落的是 `TimedLoginEnable/TimedLogin/TimedLoginDelay=0`（不是 `AutomaticLogin*`）：后者下 GDM 会把 tty1 的原 display 改跑 greeter 且永不回收，两个合成器共占 card0 → gnome-shell 刷 `Page flip failed`（207 板 lz120 实锤，见 `default-user.sh` gdm3 分支注释）。标准版选 server/minimal 档位时该项**自动失效**（扩展见 `BUILD_DESKTOP!=yes` 就跳过，不会配出一个没有 DM 却开着自动登录的镜像） |
+
+> 🏠 **`INCLUDE_HOME_DIR=yes`**：`default-user` 在 chroot 里 `useradd -m` 建的家目录会被框架的
+> `create_image_from_sdcard_rootfs` 用 `--exclude="/home/*"` 丢掉（`lib/functions/image/rootfs-to-image.sh:38`），
+> 镜像里只剩空 `/home`——用户能登录但 `$HOME` 不存在（profile-sync-daemon、AccountsService 语言保存全失败，187 实测）。
+> 两个桌面定制版无条件带这个参数（它们总是建用户）；标准版按「是否真的启用了 `default-user`」条件带。
 
 > 👤 **三种组合都有明确语义，没有「填了却没生效」**（2026-11 收口）：
 > 两者都留空 → 扩展零副作用，CI 连 `.default-user.env` 都不写（写了也没人读）；
@@ -134,6 +141,16 @@ Actions 页面四个入口：
 > （首启向导照常跑，因为镜像里确实还没有普通用户）；填了 `user_name` → 完整走建用户 + 组 + sudo + 家目录兜底。
 > CI 的 `default-user` 扩展启用门与凭据文件的写入门用的是同一个条件（用户名**或** root 口令非空），
 > 不会出现「文件写了但扩展没启用」。
+
+> ❓ **「为什么我的镜像首次开机没有 Armbian 设置向导？」**（2026-11-26 的 cm3588-nas #43 就是这个现象）
+> 向导的开关是镜像里的 `/root/.not_logged_in_yet` / `/var/lib/armbian/firstrun` 两个标记文件，谁建用户谁删它：
+> ① 启用 `rk35xx-chinese-desktop` 时，它的执行器 `rk_cn_setup_user()` 会**主动删掉这两个标记**
+> （注释原话「避免与我们的首启脚本抢用户创建」），代之以 `/usr/local/sbin/armbian-firstboot-user.sh` +
+> `rc-local.service` 静默建用户 → 向导不会出现，首启直接进（中文）桌面，用户名默认 `xiaobao`；
+> ② 启用 `default-user` 时在**构建期** chroot 内就把用户建好并清标记 → 同样没有向导；
+> ③ 两者都没启用（标准版 #43 当时正是：既没有用户输入项、也没有口令文件通道）→ 镜像里 0 个普通用户、
+> root 无口令，向导**本该**跑，但无头/串口场景看不见它，表现就是「出厂既没口令也没向导」。
+> 现在 ③ 这条已经被补上（标准版有用户表单了），要拿回官方向导只剩「六项凭据全部留空」这一种走法。
 > 注：`Build-All` / `Build-Image` 两个 workflow **没有任何用户凭据输入**，默认用户只在这两个定制版（或本地板卡 config）里生效。
 
 落地痕迹（镜像内，**不含密码**）：`/etc/default-user.conf`（用户/组/免密/自动登录开关）、`/etc/default-user.autologin`（实际 DM 与会话名）、`/etc/desktop-dm.conf`（DM/unit/是否自愈过）。
@@ -322,7 +339,7 @@ sudo ./compile.sh \
   ⚠️ 合法值只有 `minimal|mid|full`，**没有 `base`** —— 矩阵 workflow 历史上写 `base`，三个桌面向板卡全部注定失败/弹框，现已统一为 `minimal`（6h 预算下省装包时间）。
 - 桌面可用性受**架构**限制：`gnome` / `kde-plasma` / `kde-neon` / `deepin` 只支持 `arm64`/`amd64`；**armhf 板（如 RK3288 的 aio-3288c）只能选 `xfce` / `cinnamon` / `mate` / `i3-wm` / `enlightenment`**。
 - 新板卡 = `boards/<name>/` 建目录（至少 `config/boards/<name>.{csc,conf}` + `build.env`，需要补丁/overlay 再加 `patch/` `userpatches/`；`sync-board-to-build.sh` 对缺失子目录静默跳过），并在**四个** workflow 里登记：`build-image` / `build-x11` / `build-wayland` 的 `board` choice options + `build-all.yml` 的 `ALL_LIST` 白名单（漏后者会被 `::error::未知板卡` 拒进 matrix）。`build.env` 里的 `BOARD=` 必须等于板卡目录名与描述文件名。
-- **扩展只有两条启用路径，想让某扩展在「所有入口」生效必须写进 `build.env`**：① `build.env` 的 `ENABLE_EXTENSIONS`（板级，四个 workflow 都认）；② 两个桌面定制 workflow 的 `add_ext`（**只在那两条入口生效**，以 build.env 为基底去重叠加 `rkmpp-mpv` / `chromium-rkmpp` / `desktop-dm` / `bluetooth-autoconnect` / `ntp-boot-sync` / `dtb-no-mac` / `audio-friendly-names`）。`build-image.yml` / `build-all.yml` 只把 build.env 的值**原样透传**、不 add_ext（前者还刻意「未设置则不传」，避免覆盖 csc 里已有的 `ENABLE_EXTENSIONS`）→ 走这两条入口时，没在 build.env 列名的扩展一律不会出现；反过来，桌面 workflow 已 `add_ext` 的扩展在 build.env 里重复列名也无害（去重）。
+- **扩展有两条启用路径，想让某扩展在「所有入口」生效必须写进 `build.env`**：① `build.env` 的 `ENABLE_EXTENSIONS`（板级，四个 workflow 都认）；② 各 workflow 自己的 `add_ext`（以 build.env 为基底去重叠加）。2026-11-29 起四个入口都有 `add_ext`：**三条单板/定制入口**（`build-image.yml` / `build-wayland.yml` / `build-x11.yml`）统一追加 `cn-timezone` + `ntp-boot-sync`，两个定制版另有 `rkmpp-mpv` / `chromium-rkmpp` / `desktop-dm` / `bluetooth-autoconnect` / `dtb-no-mac` / `audio-friendly-names`，标准版按凭据非空追加 `default-user`；**矩阵版**（`build-all.yml`）追加 `desktop-dm`（桌面向）与 `cn-timezone` / `ntp-boot-sync`（所有向）。矩阵版没有用户输入，故**不会**追加 `default-user`。反过来，已 `add_ext` 的扩展在 build.env 里重复列名也无害（去重）。
   rk35xx 新板建议默认列 `audio-friendly-names`：扩展按 `BUILD_DESKTOP` 自动分流（桌面装 boot oneshot，开机按 `ID_PATH` 现场生成 udev + WirePlumber 命名规则；无头只装 `audio-switch` 切 ALSA 默认出口），**一次列名同时覆盖桌面与 server 两种版本**。非 rk35xx 家族（如 RK3288 的 `rockchip`）由扩展自身门控 `LINUXFAMILY =~ ^(rk35xx|rockchip-rk3588)$` 自动跳过，列了也不落地。
 - **不要在 `.csc` / family 配置里写 `ENABLE_EXTENSIONS=` 裸赋值**（本仓库唯一这么写过的 `neardi-lz120.csc` 已删除该行）：cmdline 的 `KEY=VALUE` 只在 `early` 阶段应用，板级文件在其后的 `config_source_board_file` 阶段被 source，裸赋值会把整串顶掉；而 `initialize_extension_manager` 只在 `do_main_configuration` 首次调用时读一次 `ENABLE_EXTENSIONS`，之后 `enable_extension()` 撞上「已初始化」直接 `exit 2`，被顶掉的项目毫无补救机会。板级兜底一律写进 `build.env`（四个 workflow 都读、都透传）。`sync-board-to-build.sh` 已加守卫：板级 `config/boards/*.{csc,conf}` 里出现这些键（`ENABLE_EXTENSIONS` + 命令行会传的 12 个键）的行首裸赋值就拒绝同步并 `exit 1`，四条 CI 入口与本机同步都经过它。2026-11-22 的 lz120 X11/Wayland 两次构建就因此只剩 `.csc` 里的 3 项，桌面 workflow 追加的 8 项（`desktop-dm`、`default-user`、`rkmpp-mpv`、`chromium-rkmpp`、`rk35xx-chinese-desktop` 等）全丢 → 镜像没有 `display-manager.service`，首启向导走完重启就停在文字界面。
 - **直接沿用上游板卡**（不为 DTS/U-Boot 造本地分叉）时：正文**逐字节照抄**上游，加 15 行 provenance 头（来源 commit + 原路径 + 「导入即分叉」告警 + 可复制的 `diff -u <(curl …)` 上游比对命令 + 本地改动清单），板级定制只**追加**在文件末尾的 `post_family_tweaks__*` 里并逐条登记进清单。从此以后上游对同板的改动不会自动生效，靠那个 diff 命令手动回合。

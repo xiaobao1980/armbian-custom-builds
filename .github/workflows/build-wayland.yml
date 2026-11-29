@@ -423,6 +423,9 @@ jobs:
           add_ext bluetooth-autoconnect
           # 每次开机强制 NTP 校时（无 RTC 电池板上电时间归零，chrony/timesyncd 渐进同步不够）
           add_ext ntp-boot-sync
+          # 出厂中国时区。中文桌面扩展也设时区，但那条有 LINUXFAMILY/BRANCH/minimal 三重闸门，
+          # 且本扩展在 customize_image 阶段执行（更晚）→ 未设 CN_TZ 时继承 RK_CN_TZ，见其头注释。
+          add_ext cn-timezone
           # 构建时去除 DTB 写死 MAC，让 RK 厂商内核从 efuse/cpuid 派生每板唯一 MAC
           add_ext dtb-no-mac
           # 声卡友好命名：HDMI-0/HDMI-1/DP/耳机 不再全叫 "Built-in Audio"。
@@ -693,6 +696,7 @@ jobs:
             KERNEL_BTF=no \
             EXPERT=yes \
             SHARE_LOG=yes \
+            DOWNLOAD_MIRROR=china \
             COMPRESS_OUTPUTIMAGE=${BUILD_COMPRESS} \
             ${RK_STRICT_ARGS} \
             build

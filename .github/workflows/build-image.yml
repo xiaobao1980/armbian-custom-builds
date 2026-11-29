@@ -55,6 +55,45 @@ on:
           - mid
           - full
 
+      # 与两个桌面定制版逐字同名同义（build-wayland.yml:79 / build-x11.yml 同段），
+      # 标准版此前完全没有这几项 → 出的镜像既没有口令、也没有普通用户（见 README
+      # 「首启没有向导」一节：口令唯一通道是 0600 凭据文件，留空即不写）。
+      user_name:
+        description: "默认用户名 (小写字母/数字/下划线/连字符; 留空=不创建默认用户)"
+        type: string
+        required: false
+        default: xiaobao
+
+      user_password:
+        description: "默认用户密码 (仅允许 A-Za-z0-9 . _ + # = : @ % -，4~64 位)"
+        type: string
+        required: false
+        default: "123456"
+
+      root_password:
+        description: "root 密码 (留空=不改 root 密码; 字符集同用户密码)"
+        type: string
+        required: false
+        default: "123456789"
+
+      user_groups:
+        description: "附加组 (逗号分隔, 不存在的组自动跳过)"
+        type: string
+        required: false
+        default: "sudo,adm,audio,video,plugdev,netdev,render,input,dialout,cdrom"
+
+      sudo_nopasswd:
+        description: "该用户 sudo 免密"
+        type: boolean
+        required: false
+        default: true
+
+      desktop_autologin:
+        description: "桌面自动登录该用户 (仅 edition=desktop 有效; server/minimal 无显示管理器，该项不起作用)"
+        type: boolean
+        required: false
+        default: true
+
       kernel_branch:
         description: "内核分支 (vendor=厂商 BSP / current / edge / legacy; default=用板卡默认)"
         type: choice
@@ -151,6 +190,23 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # 必须排在任何会回显 env 的步骤之前：GitHub 每个 step 开头都会打印 env，
+      # add-mask 只有「在打印之前就已生效」才拦得住明文口令。与两个桌面定制版同段。
+      - name: 注册密码掩码 (先于任何 env 回显, 避免明文进日志)
+        run: |
+          mask() { if [ -n "$1" ]; then echo "::add-mask::$1"; return 0; fi; return 0; }
+          # 掩码是尽力而为的兜底：读不到 event JSON 或缺 jq 时显式告警，不静默跳过。
+          # 真正的防线是口令只走 0600 凭据文件，编译步骤的 env 不带口令。
+          if [ ! -r "${GITHUB_EVENT_PATH:-/dev/null}" ]; then
+            echo "::warning::读不到 event JSON，密码掩码未注册（本 workflow 的口令只走凭据文件，不进 env/日志）"
+          elif ! command -v jq >/dev/null 2>&1; then
+            echo "::warning::无 jq，密码掩码未注册（同上，口令不依赖 env 通道）"
+          else
+            mask "$(jq -r '.inputs.user_password // ""' "$GITHUB_EVENT_PATH" 2>/dev/null)"
+            mask "$(jq -r '.inputs.root_password // ""' "$GITHUB_EVENT_PATH" 2>/dev/null)"
+            echo "密码掩码已注册"
+          fi
 
       - name: Free disk space (构建需要 ~50GB)
         uses: jlumbroso/free-disk-space@main
@@ -309,6 +365,10 @@ jobs:
           IN_KV: ${{ inputs.kernel_version }}
           IN_REL: ${{ inputs.release }}
           IN_COMPRESS: ${{ inputs.compress }}
+          IN_USER: ${{ inputs.user_name }}
+          IN_UPASS: ${{ inputs.user_password }}
+          IN_RPASS: ${{ inputs.root_password }}
+          IN_GROUPS: ${{ inputs.user_groups }}
         run: |
           set -euo pipefail
 
@@ -358,15 +418,60 @@ jobs:
             echo "桌面: ${DE} / 档位 ${TIER} / 架构 ${ARCH}"
           fi
 
+          # ---- 4b. 凭据字符集校验（与两个桌面定制版逐字一致）----
+          # 二次掩码兜底：上面掩码步骤若读不到 event JSON / 缺 jq，这里仍能补上。
+          # 空值必须跳过 —— `::add-mask::` 后留空会让 runner 报无值命令，
+          # 而「掩一个空串」等于给日志里所有位置盖掩码。
+          mask() { if [ -n "$1" ]; then echo "::add-mask::$1"; return 0; fi; return 0; }
+          mask "${IN_UPASS}"
+          mask "${IN_RPASS}"
+          if [ -n "${IN_USER}" ]; then
+            [[ "${IN_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
+              || { echo "::error::user_name 非法: '${IN_USER}'（要求 ^[a-z_][a-z0-9_-]{0,31}$）"; exit 1; }
+            case "${IN_USER}" in
+              root|daemon|bin|sys|nobody|admin) echo "::error::user_name '${IN_USER}' 是系统保留名"; exit 1 ;;
+            esac
+            [[ "${IN_UPASS}" =~ ^[A-Za-z0-9._+#=:@%-]{4,64}$ ]] \
+              || { echo "::error::user_password 字符集受限（只允许 A-Za-z0-9 . _ + # = : @ % -，4~64 位）"; exit 1; }
+          fi
+          if [ -n "${IN_RPASS}" ]; then
+            [[ "${IN_RPASS}" =~ ^[A-Za-z0-9._+#=:@%-]{4,64}$ ]] \
+              || { echo "::error::root_password 字符集受限（同 user_password 规则）"; exit 1; }
+          fi
+          if [ -n "${IN_GROUPS}" ]; then
+            [[ "${IN_GROUPS}" =~ ^[A-Za-z0-9_,]*$ ]] \
+              || { echo "::error::user_groups 非法（只允许字母数字下划线与逗号）"; exit 1; }
+          fi
+
           # ---- 5. 组装参数串 ----
           ARGS="BOARD=${BOARD} BRANCH=${BRANCH} RELEASE=${RELEASE}"
           ARGS="${ARGS} BUILD_DESKTOP=${BUILD_DESKTOP} BUILD_MINIMAL=${BUILD_MINIMAL}"
           if [ "${BUILD_DESKTOP}" = "yes" ]; then
             ARGS="${ARGS} DESKTOP_ENVIRONMENT=${DE} DESKTOP_TIER=${TIER}"
           fi
-          # 扩展: build.env 未设置则不传, 避免覆盖 csc 里已有的 ENABLE_EXTENSIONS
-          if [ -n "${ENABLE_EXTENSIONS:-}" ]; then
-            ARGS="${ARGS} ENABLE_EXTENSIONS=${ENABLE_EXTENSIONS}"
+          # ---- 扩展：以板卡 build.env 为基底，再叠加三项公共扩展 ----
+          # 叠加后 EXT 必然非空（cn-timezone/ntp-boot-sync 无条件），与两个桌面定制版
+          # 一样总是传 ENABLE_EXTENSIONS；空值仍不传，保住「板级没配也不要用空串顶掉默认」。
+          #   cn-timezone    —— 所有版本默认中国时区。原先时区只由中文桌面扩展顺手设置，
+          #                     而它自带 LINUXFAMILY/BRANCH/minimal 三重闸门，够不着的板
+          #                     （aio-3288c、lz120 无头、任何 minimal 档）出厂就是 UTC。
+          #   ntp-boot-sync  —— 每次开机强制 NTP 跳步校时（无 RTC 电池板上电时间归零 →
+          #                     TLS 证书校验失败，连 apt 都挂，而且没人看得见）。
+          #   default-user   —— 用户名或 root 口令【任一】非空才加。只看用户名的话，
+          #                     「留空用户名、只填 root 密码」会写出凭据文件却没扩展读它。
+          EXT="${ENABLE_EXTENSIONS:-}"
+          add_ext() { case ",${EXT}," in *",$1,"*) ;; *) EXT="${EXT:+${EXT},}$1" ;; esac; }
+          add_ext cn-timezone
+          add_ext ntp-boot-sync
+          { [ -n "${IN_USER}" ] || [ -n "${IN_RPASS}" ]; } && add_ext default-user
+          # default-user 在 chroot 里 useradd -m 建的家目录会被框架的
+          # create_image_from_sdcard_rootfs 用 --exclude="/home/*" 丢掉
+          # （lib/functions/image/rootfs-to-image.sh:38）→ 镜像里 /home 是空的，
+          # 用户存在却没有 $HOME。只在真启用 default-user 时带上（与两个桌面定制版同源，
+          # 那边是无条件建用户所以无条件带）。
+          case ",${EXT}," in *,default-user,*) ARGS="${ARGS} INCLUDE_HOME_DIR=yes" ;; esac
+          if [ -n "${EXT}" ]; then
+            ARGS="${ARGS} ENABLE_EXTENSIONS=${EXT}"
           fi
           # 内核版本锁定 (高级): tag:v<x.y.z>
           if [ -n "${IN_KV}" ]; then
@@ -382,6 +487,86 @@ jobs:
           echo "args=${ARGS}" >> "$GITHUB_OUTPUT"
           echo "compress=${COMPRESS}" >> "$GITHUB_OUTPUT"
           echo "release=${RELEASE}" >> "$GITHUB_OUTPUT"
+
+      # 为什么要单独写文件：compile.sh 以非 root 启动时会 `exec sudo --preserve-env
+      # <白名单>` 重启自己（上游 lib/functions/cli/utils-cli.sh），普通 env 全被丢弃 ——
+      # 只靠 step 的 env: 传 DEFAULT_USER_NAME，扩展读到时是空的，会静默跳过建用户。
+      # 文件通道不进 CLI 参数（不污染日志/进程列表），扩展读取后立刻删除。
+      - name: 准备构建期用户凭据 (文件通道, 规避 sudo 环境白名单)
+        # ⚠️ 门控不能只看 user_name：root 口令与用户名无关（中文桌面扩展自己建用户，
+        # server 镜像也走它）。用户名或 root 口令任一非空就进来，内部再按项分支。
+        if: ${{ inputs.user_name != '' || inputs.root_password != '' }}
+        env:
+          IN_USER: ${{ inputs.user_name }}
+          IN_UPASS: ${{ inputs.user_password }}
+          IN_RPASS: ${{ inputs.root_password }}
+          IN_GROUPS: ${{ inputs.user_groups }}
+          IN_NOPASSWD: ${{ inputs.sudo_nopasswd }}
+          IN_AUTOLOGIN: ${{ inputs.desktop_autologin }}
+        run: |
+          set -euo pipefail
+          DEST="armbian-build/userpatches/.default-user.env"
+          mkdir -p "$(dirname "${DEST}")"
+          umask 077
+          : > "${DEST}"
+          # 用户名非空：整套用户键都写；留空则只写 root 口令一行 —— 扩展侧
+          # _default_user_enabled 同时认 DEFAULT_USER_NAME 与 DEFAULT_ROOT_PASSWORD。
+          # 会话类型这里【不写】DEFAULT_DESKTOP_SESSION_TYPE：标准版不强制 X11/Wayland
+          # （两个桌面定制版才钉死各自会话），留空即扩展默认 auto。
+          if [ -n "${IN_USER}" ]; then
+            {
+              printf 'DEFAULT_USER_NAME=%q\n' "${IN_USER}"
+              printf 'DEFAULT_USER_PASSWORD=%q\n' "${IN_UPASS}"
+              printf 'DEFAULT_USER_SHELL=%q\n' "/bin/bash"
+              if [ "${IN_NOPASSWD}" = "true" ]; then
+                printf 'DEFAULT_SUDO_NOPASSWD=%q\n' "yes"
+              else
+                printf 'DEFAULT_SUDO_NOPASSWD=%q\n' "no"
+              fi
+              if [ "${IN_AUTOLOGIN}" = "true" ]; then
+                printf 'DEFAULT_DESKTOP_AUTOLOGIN=%q\n' "yes"
+              else
+                printf 'DEFAULT_DESKTOP_AUTOLOGIN=%q\n' "no"
+              fi
+              if [ -n "${IN_GROUPS}" ]; then
+                printf 'DEFAULT_USER_GROUPS=%q\n' "${IN_GROUPS}"
+              fi
+            } >> "${DEST}"
+          fi
+          if [ -n "${IN_RPASS}" ]; then
+            printf 'DEFAULT_ROOT_PASSWORD=%q\n' "${IN_RPASS}" >> "${DEST}"
+          fi
+          if [ -s "${DEST}" ]; then
+            chmod 600 "${DEST}"
+          else
+            rm -f "${DEST}"
+            echo "::notice::user_name 与 root_password 均为空：不写 .default-user.env（扩展零副作用）"
+          fi
+
+          # rk35xx-chinese-desktop 读的是 RK_CN_* 而非 DEFAULT_*，同样必须走文件通道；
+          # 板卡 build.env 没启用该扩展时，这行只是没人读的 0600 文件，扩展收尾会删。
+          CN_DEST="armbian-build/userpatches/.rk-cn-pass.env"
+          : > "${CN_DEST}"
+          if [ -n "${IN_USER}" ]; then
+            printf 'RK_CN_USER=%q\n' "${IN_USER}" >> "${CN_DEST}"
+          fi
+          if [ -n "${IN_UPASS}" ]; then
+            printf 'RK_CN_USER_PASS=%q\n' "${IN_UPASS}" >> "${CN_DEST}"
+          fi
+          if [ -n "${IN_RPASS}" ]; then
+            printf 'RK_CN_ROOT_PASS=%q\n' "${IN_RPASS}" >> "${CN_DEST}"
+          fi
+          # 全空输入不留空文件：扩展 source 空文件是无操作，但删掉更干净。
+          [ -s "${CN_DEST}" ] || rm -f "${CN_DEST}"
+          chmod 600 "${CN_DEST}" 2>/dev/null || true
+          # 只报【键名】，绝不回显值（值就是口令本身，日志不受 GitHub 掩码保护）。
+          keys_only() {
+            if [ ! -s "$1" ]; then printf '（未写入）'; return 0; fi
+            cut -d= -f1 "$1" | paste -sd, -
+          }
+          K_DEFAULT="$(keys_only "${DEST}")"
+          K_CN="$(keys_only "${CN_DEST}")"
+          echo "::notice::凭据文件（0600，扩展读后即删）.default-user.env[${K_DEFAULT}] .rk-cn-pass.env[${K_CN}]"
 
       - name: 预拉 rkmpp-stack 预编译包 (避免 CI 6h 上限内编不完)
         # 背景: GitHub-hosted runner 只有 2 vCPU; x86 上还需 qemu 模拟 arm64, 栈源码编译
@@ -444,9 +629,15 @@ jobs:
             KERNEL_BTF=no \
             EXPERT=yes \
             SHARE_LOG=yes \
+            DOWNLOAD_MIRROR=china \
             COMPRESS_OUTPUTIMAGE=${BUILD_COMPRESS} \
             ${RK_STRICT_ARGS} \
             build
+
+      # 双保险：扩展读后已自删；这里兜住「扩展没跑到 / 编译中途失败」的残留
+      - name: 清理用户凭据文件 (无论成败)
+        if: always()
+        run: rm -f armbian-build/userpatches/.default-user.env armbian-build/userpatches/.rk-cn-pass.env && echo "凭据文件已清理"
 
       - name: 检查可保存的构件
         id: cache-payload
