@@ -410,9 +410,10 @@ jobs:
           FAMILY=$(sed -n 's/^BOARDFAMILY=//p' \
             "armbian-build/config/boards/${BOARD}.csc" \
             "armbian-build/config/boards/${BOARD}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
-          ARCH=$(sed -n 's/^ARCH=//p' "armbian-build/config/sources/families/${FAMILY}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
-          ARCH="${ARCH:-arm64}"
-          echo "板卡: ${BOARD} / 家族 ${FAMILY:-未解析} / 架构 ${ARCH}"
+          # ARCH 交给统一守卫解析：家族主文件经常不直接写 ARCH（rk35xx / rockchip-rk3588 的
+          # ARCH=arm64 是从 include/rockchip64_common.inc 里 source 进来的），自己 sed 只能兜 arm64。
+          ARCH=$(bash scripts/check-build-args.sh arch --tree armbian-build --board "${BOARD}" 2>/dev/null || echo arm64)
+          echo "板卡: ${BOARD} / 家族 ${FAMILY:-未解析} / 架构 ${ARCH:-arm64}"
 
           # ---- 3. 桌面向：DE 与 tier 必须显式传 ----
           # 上游 lib/functions/configuration/config-desktop.sh 里 DE 选择与 tier 选择
@@ -459,23 +460,12 @@ jobs:
           else
             RELEASE="${IN_REL}"; RELShown="${IN_REL}"
           fi
-          # 传之前拿构建树里的发行版元数据自检一遍，免得无效组合跑到 rootfs 阶段才炸。
-          DIST_DIR="armbian-build/config/distributions/${RELEASE}"
-          if [ ! -f "${DIST_DIR}/support" ]; then
-            echo "::error::构建树里没有发行版 ${RELEASE}（缺 ${DIST_DIR}/support）；请改用下拉里的其它发行版"
-            exit 1
-          fi
-          SUP=$(cat "${DIST_DIR}/support" 2>/dev/null || true)
-          DARCH=$(tr -d ' ' < "${DIST_DIR}/architectures" 2>/dev/null || true)
-          if [ -n "${DARCH}" ]; then
-            case " ${DARCH//,/ } " in
-              *" ${ARCH} "*) ;;
-              *) echo "::error::${RELEASE} 不支持架构 ${ARCH}（本板 ${BOARD}；该发行版可选 ${DARCH}）"; exit 1 ;;
-            esac
-          fi
-          # EOS 的发行版上游连交互菜单都不列（menu.sh:106 直接 skip），选了只能提醒不拦死。
-          [ "${SUP}" = "eos" ] && echo "::warning::${RELEASE} 官方已 EOS（下载站不再出这个版本），产物无法与官方基线对拍"
-          echo "内核分支: ${BRANCH} / 发行版: ${RELEASE}（上游支持级 ${SUP:-?}）"
+          # 传之前用统一守卫自检组合：BRANCH 是否在板卡 KERNEL_TARGET 里、RELEASE 目录是否存在、
+          # 其 architectures 是否覆盖本板架构、support=eos 只提醒。免得无效组合跑到 rootfs 阶段才炸。
+          bash scripts/check-build-args.sh args \
+            --tree armbian-build --board "${BOARD}" \
+            --branch "${BRANCH}" --release "${RELEASE}" --arch "${ARCH}"
+          echo "内核分支: ${BRANCH} / 发行版: ${RELEASE}"
           ARGS="${ARGS} BRANCH=${BRANCH} RELEASE=${RELEASE}"
 
           # ---- 5. 扩展：中国化两件套（+ 非桌面可选两件套） ----

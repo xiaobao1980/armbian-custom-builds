@@ -69,6 +69,14 @@ scripts/
 │                          #   第 3 个参数 profile：full（默认，全量定制）| official（官方档：
 │                          #   只投 config/ + patch/ + userpatches/{kernel,u-boot}/ + 四个白名单扩展，
 │                          #   即中国化两件套 + 非桌面两件套；启用哪几条仍由 ENABLE_EXTENSIONS 决定）
+├── check-build-args.sh             # 五条 CI 入口共用的参数守卫，三种模式：
+│                          #   keys <目录名>  build.env 必备键自检（只 grep 不 source，
+│                          #                  免得在 set -u 下只剩「BRANCH: unbound variable」）
+│                          #   arch --tree --board  解析本板 ARCH（家族主文件没有就顺着
+│                          #                        source 的 include/*.inc 再读，rk35xx/rockchip-rk3588 即如此）
+│                          #   args --tree --board --branch --release
+│                          #                  BRANCH ∈ KERNEL_TARGET、RELEASE 目录存在、
+│                          #                  architectures 覆盖本板架构；support=eos 只提醒
 └── fetch-prebuilt-rkmpp.sh         # 按【最终 RELEASE】选 rkmpp-stack 预编译 tag 拉到 build 树（四个 workflow 共用）
 ```
 
@@ -400,7 +408,12 @@ sudo ./compile.sh \
 
 - **`BUILD_DESKTOP=yes` 必须同时给 `DESKTOP_ENVIRONMENT` 和 `DESKTOP_TIER`**：新框架会在缺省时弹 `Choose a desktop environment` / `Choose desktop tier` 对话框，CI 无 TTY 直接以 `stdin is not a terminal. can't use dialog` 退 43。档位 `minimal`（仅 DE，~500MB）/ `mid`（+浏览器、文件管理器、媒体，~1GB）/ `full`（+办公、创作、开发，~2.5GB）。
   ⚠️ 合法值只有 `minimal|mid|full`，**没有 `base`** —— 矩阵 workflow 历史上写 `base`，三个桌面向板卡全部注定失败/弹框，现已统一为 `minimal`（6h 预算下省装包时间）。
-- **CI 里 `BRANCH` / `RELEASE` 同样不能留空**：上游 `interactive_config_ask_branch()`（`interactive.sh:287`）与 `interactive_config_ask_release()`（`:348`）都只在变量非空时才 `return 0`，为空即落到 `dialog_if_terminal_set_vars`，而 `menu.sh:21-30` 开头就判定「stdin/stdout/stderr 不是 tty」或 `CI=true` → `exit_with_error`，与桌面缺 DE/tier 是同一类退 43（2026-11-29 官方档首次实跑就栽在 `kernel_branch=default` 不传 `BRANCH`）。上游全仓**不存在** `DEFAULT_RELEASE` 这个键，发行版没有回落可依赖。所以 `build-official.yml` 在 args 步骤里把 `default` 解析成具体值再传：内核取板卡 `KERNEL_TARGET` 首项（`interactive.sh:292` 按 `${KERNEL_TARGET//,/ }` 顺序入列、无 `--default-item`，首项即交互菜单第一项），发行版取 `trixie`（当前 Debian stable）；随后拿 `config/distributions/<rel>/{support,architectures}` 自检——发行版目录缺失或架构不覆盖本板就 `::error::` 早退，`support=eos` 只提醒不拦（上游菜单是直接不列 EOS，但我们仍允许显式选来做历史对拍）。
+- **CI 里 `BRANCH` / `RELEASE` 同样不能留空**：上游 `interactive_config_ask_branch()`（`interactive.sh:287`）与 `interactive_config_ask_release()`（`:348`）都只在变量非空时才 `return 0`，为空即落到 `dialog_if_terminal_set_vars`，而 `menu.sh:21-30` 开头就判定「stdin/stdout/stderr 不是 tty」或 `CI=true` → `exit_with_error`，与桌面缺 DE/tier 是同一类退 43（2026-11-29 官方档首次实跑就栽在 `kernel_branch=default` 不传 `BRANCH`）。上游全仓**不存在** `DEFAULT_RELEASE` 这个键，发行版没有回落可依赖。所以 `build-official.yml` 在 args 步骤里把 `default` 解析成具体值再传：内核取板卡 `KERNEL_TARGET` 首项（`interactive.sh:292` 按 `${KERNEL_TARGET//,/ }` 顺序入列、无 `--default-item`，首项即交互菜单第一项），发行版取 `trixie`（当前 Debian stable）。
+- **参数校验统一走 `scripts/check-build-args.sh`，五条入口都调**（不要再往 workflow 里复制 sed/case 片段）：
+  - `keys <boards 下目录名>` —— 在 `source build.env` **之前**跑（标准版/X11/Wayland 是独立步骤，矩阵版在 args 步骤内 source 前一行）。只 grep 不 source：这些步骤都开了 `set -u`，缺键只会得到 `BRANCH: unbound variable` 这种看不出根因的报错。必备键 `BOARD/BRANCH/RELEASE/BUILD_DESKTOP/BUILD_MINIMAL`，`BUILD_DESKTOP=yes` 时再加 `DESKTOP_ENVIRONMENT/DESKTOP_TIER`。
+  - `args --tree <build树> --board <真实 id> --branch <已解析值> --release <已解析值>` —— 拦下空值（就是退 43 的根因）、`BRANCH ∉ KERNEL_TARGET`（如给 `aio-3288c` 选 `legacy`、给 `h96s` 选 `current`）、发行版目录不存在、`architectures` 不覆盖本板架构；`support=eos` 只 `::warning::`（显式选 eos 通常是为了对拍老镜像）。
+  - `arch --tree --board` —— 解析本板 ARCH。家族主文件常常不直接写它（`rk35xx`、`rockchip-rk3588` 的 `ARCH=arm64` 在 `include/rockchip64_common.inc` 里），标准版与官方档原先都靠 `ARCH="${ARCH:-arm64}"` 兜底，现在改用该模式（诊断行走 stderr，stdout 只有架构值，可直接 `$(…)` 捕获）。
+  校验用的是**已同步进构建树**的板卡定义，所以 `.csc` 里改 `KERNEL_TARGET` 立刻生效。新增板卡若 `KERNEL_TARGET` 与实际能编的分支不符，会在这里报出来而不是烧掉四分钟编译。
 - 桌面可用性受**架构**限制：`gnome` / `kde-plasma` / `kde-neon` / `deepin` 只支持 `arm64`/`amd64`；**armhf 板（如 RK3288 的 aio-3288c）只能选 `xfce` / `cinnamon` / `mate` / `i3-wm` / `enlightenment`**。
 - 新板卡 = `boards/<name>/` 建目录（至少 `config/boards/<name>.{csc,conf}` + `build.env`，需要补丁/overlay 再加 `patch/` `userpatches/`；`sync-board-to-build.sh` 对缺失子目录静默跳过），并在**五个** workflow 里登记：`build-image` / `build-x11` / `build-wayland` / `build-official` 的 `board` choice options + `build-all.yml` 的 `ALL_LIST` 白名单（漏后者会被 `::error::未知板卡` 拒进 matrix）。`build.env` 里的 `BOARD=` 必须等于**板卡描述文件名**（`config/boards/<name>.{csc,conf}`）—— armbian 就是按文件名找板卡；目录名只是本仓别名，允许与它不同（`boards/h96s/` 里的描述文件是 `h96-m9.csc`，故 `BOARD=h96-m9`）。五个 workflow 的 `board` 下拉填的是**目录名**：四条读 build.env 的入口直接拿 `BOARD=`，不读 build.env 的官方档则从 `boards/<目录>/config/boards/` 的文件名反推真实 id。
 - **扩展有两条启用路径，想让某扩展在「所有入口」生效必须写进 `build.env`**：① `build.env` 的 `ENABLE_EXTENSIONS`（板级，四个 workflow 都认）；② 各 workflow 自己的 `add_ext`（以 build.env 为基底去重叠加）。2026-11-29 起四个入口都有 `add_ext`：**三条单板/定制入口**（`build-image.yml` / `build-wayland.yml` / `build-x11.yml`）统一追加 `cn-timezone` + `ntp-boot-sync`，两个定制版另有 `rkmpp-mpv` / `chromium-rkmpp` / `desktop-dm` / `bluetooth-autoconnect` / `dtb-no-mac` / `audio-friendly-names`，标准版按凭据非空追加 `default-user`；**矩阵版**（`build-all.yml`）追加 `desktop-dm`（桌面向）与 `cn-timezone` / `ntp-boot-sync`（所有向）。矩阵版没有用户输入，故**不会**追加 `default-user`。**标准版与矩阵版对非桌面（`BUILD_DESKTOP != yes`）还各追加 `usb-automount` + `audio-friendly-names`** —— 前者补 server 档缺的卷管理器，后者只为拿 `audio-switch`（板级 build.env 已列名的靠 `add_ext` 去重，真正为的是把 `aio-3288c` 这类非 rk35xx 板也带上）。桌面档两条都不加：音频出口归 PipeWire/WirePlumber，存储归桌面卷管理器。**官方档**（`build-official.yml`）是例外：它不读 build.env、也不 `add_ext`，`ENABLE_EXTENSIONS` 在 args 步骤里直接拼 —— 恒定 `cn-timezone,ntp-boot-sync`，非桌面向再按 `non_desktop_tools`（默认开）追加 `usb-automount,audio-friendly-names`；同步脚本投进树的仍是这 4 个文件（未启用的扩展文件是惰性的）。反过来，已 `add_ext` 的扩展在 build.env 里重复列名也无害（去重）。

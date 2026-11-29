@@ -234,9 +234,15 @@ jobs:
           # 没有 set -e 时 build.env 缺失只会让 source 打个 "No such file" 就继续，
           # 于是 ARGS 里全是空值、失败推迟到 compile.sh 深处才炸，日志完全看不出根因。
           [ -r "${ENV_FILE}" ] || { echo "::error::缺少板卡配置 ${ENV_FILE}"; exit 1; }
+          # 统一守卫之一：先点出缺哪个键，再 source。本步骤开了 set -u，缺键只会得到
+          # 「BRANCH: unbound variable」这种看不出根因的报错。
+          bash scripts/check-build-args.sh keys "${IN_BOARD}"
           # shellcheck disable=SC1091
           source "${ENV_FILE}"
           ARGS="BOARD=${BOARD} BRANCH=${BRANCH} RELEASE=${RELEASE} BUILD_DESKTOP=${BUILD_DESKTOP} BUILD_MINIMAL=${BUILD_MINIMAL}"
+          # 统一守卫之二：BRANCH 是否在板卡 KERNEL_TARGET 里、RELEASE 是否存在于构建树且覆盖本板架构。
+          bash scripts/check-build-args.sh args \
+            --tree armbian-build --board "${BOARD}" --branch "${BRANCH}" --release "${RELEASE}"
           EXTS="${ENABLE_EXTENSIONS:-}"
           # BUILD_DESKTOP=yes 必须显式给桌面环境和档位, 否则弹 dialog(无 TTY 直接挂)
           if [ "${BUILD_DESKTOP}" = "yes" ]; then

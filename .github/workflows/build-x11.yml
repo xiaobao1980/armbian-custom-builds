@@ -245,6 +245,13 @@ jobs:
           IN_BOARD: ${{ inputs.board }}
         run: bash scripts/sync-board-to-build.sh "${IN_BOARD}" armbian-build
 
+      - name: "校验板卡 build.env 键位 (统一守卫, 必须早于 source)"
+        env:
+          IN_BOARD: ${{ inputs.board }}
+        # 本 workflow 的 args 步骤会在 set -u 下 source build.env，缺键只会得到
+        # 「BRANCH: unbound variable」这种看不出根因的报错，故先按名字点出来。
+        run: bash scripts/check-build-args.sh keys "${IN_BOARD}"
+
       - name: 计算构件缓存键 (kernel/u-boot 与 rootfs 分离)
         id: cache-key
         env:
@@ -434,6 +441,9 @@ jobs:
           # 可用性边界：mpv 0.41 需 libplacebo >= 6.338.2（trixie/noble ✓，jammy/bookworm ✗）；
           # chromium+rkmpp 只在 jammy/noble 的 PPA。故 noble = 两件事都有，trixie = 只有 mpv。
           ARGS="BOARD=${BOARD} BRANCH=${BRANCH_FINAL} RELEASE=${REL_FINAL}"
+          # 统一守卫：BRANCH 是否在板卡 KERNEL_TARGET 里、RELEASE 是否存在于构建树且覆盖本板架构。
+          bash scripts/check-build-args.sh args \
+            --tree armbian-build --board "${BOARD}" --branch "${BRANCH_FINAL}" --release "${REL_FINAL}"
           ARGS="${ARGS} BUILD_DESKTOP=yes BUILD_MINIMAL=no"
           ARGS="${ARGS} DESKTOP_ENVIRONMENT=${DE_FINAL} DESKTOP_TIER=${TIER_FINAL}"
           ARGS="${ARGS} ENABLE_EXTENSIONS=${EXT}"

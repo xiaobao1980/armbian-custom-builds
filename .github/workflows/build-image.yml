@@ -257,6 +257,13 @@ jobs:
           IN_BOARD: ${{ inputs.board }}
         run: bash scripts/sync-board-to-build.sh "${IN_BOARD}" armbian-build
 
+      - name: "校验板卡 build.env 键位 (统一守卫, 必须早于 source)"
+        env:
+          IN_BOARD: ${{ inputs.board }}
+        # 本 workflow 的 args 步骤会在 set -u 下 source build.env，缺键只会得到
+        # 「BRANCH: unbound variable」这种看不出根因的报错，故先按名字点出来。
+        run: bash scripts/check-build-args.sh keys "${IN_BOARD}"
+
       - name: 计算构件缓存键 (kernel/u-boot 与 rootfs 分离)
         id: cache-key
         env:
@@ -414,7 +421,7 @@ jobs:
             FAMILY=$(sed -n 's/^BOARDFAMILY=//p' \
               "armbian-build/config/boards/${BOARD}.csc" \
               "armbian-build/config/boards/${BOARD}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
-            ARCH=$(sed -n 's/^ARCH=//p' "armbian-build/config/sources/families/${FAMILY}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
+            ARCH=$(bash scripts/check-build-args.sh arch --tree armbian-build --board "${BOARD}" 2>/dev/null || echo arm64)
             ARCH="${ARCH:-arm64}"
             case "${ARCH}:${DE}" in
               armhf:gnome|armhf:kde-plasma|armhf:budgie)
@@ -451,6 +458,10 @@ jobs:
 
           # ---- 5. 组装参数串 ----
           ARGS="BOARD=${BOARD} BRANCH=${BRANCH} RELEASE=${RELEASE}"
+          # 统一守卫：BRANCH 是否在板卡 KERNEL_TARGET 里、RELEASE 是否存在于构建树且覆盖本板架构。
+          # 板卡不支持的内核分支（如给 aio-3288c 选 legacy）以前会跑到内核配置阶段才炸，这里提前拦。
+          bash scripts/check-build-args.sh args \
+            --tree armbian-build --board "${BOARD}" --branch "${BRANCH}" --release "${RELEASE}"
           ARGS="${ARGS} BUILD_DESKTOP=${BUILD_DESKTOP} BUILD_MINIMAL=${BUILD_MINIMAL}"
           if [ "${BUILD_DESKTOP}" = "yes" ]; then
             ARGS="${ARGS} DESKTOP_ENVIRONMENT=${DE} DESKTOP_TIER=${TIER}"
