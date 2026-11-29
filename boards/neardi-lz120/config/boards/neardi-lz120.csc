@@ -155,7 +155,19 @@ PACKAGE_LIST_ADDITIONAL="$PACKAGE_LIST_ADDITIONAL i2c-tools libdrm-tests"
 # ApplyMonitorsConfig 只改运行态、不落 ~/.config/monitors.xml（实测无该文件），
 # 所以每次登录都要靠 autostart 重放一次；lightdm 那两个 setup-script 覆盖 X11 的 greeter，
 # GDM greeter 没覆盖（那是 gdm 用户的会话，本 hook 不去碰）。
+
+# rk_official_skip <一句话说明> —— 官方档（build-official.yml 往 compile.sh 传
+# RK_OFFICIAL=yes；上游 parse_cmdline_params() 不做键白名单，合法键名 declare -g 进环境）
+# 跳过【本仓新增的软件定制】hook。硬件启动前提（DTB/overlay、u-boot 补丁）与只写日志的
+# 自检不跳过。口径见 README「维护约定」。返回 0 = 调用方应当立刻 return 0。
+function rk_official_skip() {
+	[[ "${RK_OFFICIAL:-no}" == "yes" ]] || return 1
+	display_alert "$BOARD" "官方档(RK_OFFICIAL=yes)：跳过本仓软件定制 [${1}]" "info"
+	return 0
+}
+
 function post_family_tweaks__lz120_display_layout() {
+	rk_official_skip "双屏显示布局（autostart + lightdm setup-script）" && return 0
 	[[ "${BRANCH}" == "vendor" ]] || return 0
 	[[ "${BUILD_DESKTOP:-no}" == "yes" ]] || return 0
 	[[ -d "${SDCARD:-}" ]] || { display_alert "Extension: ${BOARD}" "SDCARD 不可用，跳过显示布局" "warn"; return 0; }
@@ -394,6 +406,7 @@ LZAUTOSTART
 #   本板 /proc/cmdline 没有 initrd= 参数（无 initrd），模块一定在真根上由 modprobe 加载，
 #   install 钩子必然执行到。CAN 功能本身不受影响，只是少了调试打印。
 function post_family_tweaks__lz120_can_quiet() {
+	rk_official_skip "CAN 调试打印静默（写 /etc/modprobe.d/99-lz120-can-quiet.conf）" && return 0
 	[[ "${BRANCH}" == "vendor" ]] || return 0
 	[[ -d "${SDCARD:-}" ]] || { display_alert "Extension: ${BOARD}" "SDCARD 不可用，跳过 CAN 静默" "warn"; return 0; }
 
@@ -485,6 +498,10 @@ LZCAN
 #   验真：ldd 应回「不是动态可执行文件」，且 r27 镜像上实测 restart 后 journal 出现
 #   "attach 完成，hci0 就位" + "适配器已上电"、ps 只剩 1 枚 rtk_hciattach。
 function post_family_tweaks__lz120_bluetooth() {
+	# 官方档跳过：本 hook 是本仓补的「开机自动 attach」守护，缺了只是蓝牙要手动
+	# rtk_hciattach 起一下，不影响开机/显示，所以归软件定制而非硬件启动前提。
+	# 固件本身由 armbian-firmware 提供，不受这里影响。
+	rk_official_skip "蓝牙开机自动 attach（rtk_hciattach + service）" && return 0
 	[[ "${BRANCH}" == "vendor" ]] || return 0
 	[[ -d "${SDCARD:-}" ]] || { display_alert "Extension: ${BOARD}" "SDCARD 不可用，跳过蓝牙 attach 部署" "warn"; return 0; }
 

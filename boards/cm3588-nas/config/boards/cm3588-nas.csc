@@ -12,6 +12,9 @@
 # 本地改动清单（改一条记一条，别只靠 git blame）:
 #   (1) 仅加本注释头，正文与上游一致
 #   (2) 文件末尾新增本仓板级 hook：post_family_tweaks__cm3588_nas_serial_console（vendor 串口补 serialcon=ttyFIQ0） + cm3588_nas_journal_storage（journald 持久化）
+#       ⚠️ 官方档（build-official.yml 传 RK_OFFICIAL=yes）下 journal_storage 会被
+#          rk_official_skip 跳过（纯软件定制）；serial_console 不跳——它是 vendor 档
+#          串口有输出的硬件前提，跳了就只剩黑屏盲跑。四类口径见 README「维护约定」。
 #   (3) post_family_tweaks__cm3588_nas_rtl8125_check：RTL8125B 网卡驱动（r8125/r8169）与 rtl_nic 固件构建期自检，只写日志不改镜像
 #   (4) userpatches/kernel/rk35xx-vendor-6.1/0001-cm3588-nas-enable-pwm-fan.patch：vendor DTS 打开 pwm-fan（status disabled→okay），触发档 50..70 改 45..65 ℃
 #   (5) post_family_tweaks__cm3588_nas_fan_check：反编译镜像里的本板 DTB，核对风扇 status 与触发档是否真的落地，只写日志不改镜像
@@ -166,6 +169,19 @@ function post_config_uboot_target__extra_configs_for_cm3588-nas_uboot() {
 # ↓↓ 本仓板级开机定制（上游没有这段；已在文件头「本地改动清单」登记）↓↓
 # =============================================================================
 
+# rk_official_skip <一句话说明> —— 官方档（build-official.yml 往 compile.sh 传
+# RK_OFFICIAL=yes；上游 lib/functions/cli/utils-cli.sh:17-37 的 parse_cmdline_params()
+# 对 KEY=VALUE 不做键白名单，合法键名 declare -g 进环境，见 :146）跳过【本仓新增的软件
+# 定制】hook。硬件启动前提（DTB/overlay、u-boot 选择与补丁、serialcon/cma 这类缺了就
+# 无输出或黑屏的启动参数）、只写日志的自检、以及上游正文自带的 hook 都不跳过 ——
+# 最后那类官方下载站同样会跑，跳了反而对拍不上。分类口径见 README「维护约定」。
+# 返回 0 = 调用方应当立刻 return 0；返回 1 = 照常执行。
+function rk_official_skip() {
+	[[ "${RK_OFFICIAL:-no}" == "yes" ]] || return 1
+	display_alert "$BOARD" "官方档(RK_OFFICIAL=yes)：跳过本仓软件定制 [${1}]" "info"
+	return 0
+}
+
 # vendor 内核的调试串口是 fiq_debugger 的 ttyFIQ0，但 config/bootscripts/boot-rk35xx.cmd
 # 在 `env import armbianEnv.txt` **之前** 就 setenv serialcon "ttyS2"，而
 # config/bootenv/rk35xx.txt 模板里根本没有 serialcon 键（只有 console=both / extraargs=cma=256M）。
@@ -194,6 +210,7 @@ function post_family_tweaks__cm3588_nas_serial_console() {
 # 无人值守设备：journald 默认 volatile（日志在 /run/log/journal），一断电上一次崩溃的原因
 # 就查不到。开持久化并给占用封顶，别让日志写满系统分区。
 function post_family_tweaks__cm3588_nas_journal_storage() {
+	rk_official_skip "journald 持久化（写 /etc/systemd/journald.conf.d/50-cm3588-nas-journal.conf）" && return 0
 	mkdir -p "${SDCARD}/etc/systemd/journald.conf.d"
 	cat > "${SDCARD}/etc/systemd/journald.conf.d/50-cm3588-nas-journal.conf" <<- EOF
 		[Journal]

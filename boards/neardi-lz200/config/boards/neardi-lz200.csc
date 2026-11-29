@@ -18,6 +18,10 @@ INTRODUCED="2026"
 # Additional kernel packages - 添加蓝牙支持包
 PACKAGE_LIST_BOARD="rfkill bluetooth bluez bluez-tools pulseaudio-module-bluetooth"
 
+# 本 hook 不加 rk_official_skip：FD7352S 是 SDIO 模组，udev 时序延迟 + modules-load
+# 里那条 skw_bt_uart 是「网卡/蓝牙适配器能不能出现」的前提（官方 armbian-firmware
+# 也没有这颗的 blob），属硬件启动前提而非软件定制；其中 main.conf/pulse 那几行虽是
+# 软件定制，但和前提写在同一个 heredoc 里，拆开收益不值当，整条保留。
 function post_family_tweaks__neardi_lz200_wireless() {
     display_alert "$BOARD" "Configuring FD7352S WiFi & Bluetooth" "info"
 
@@ -187,8 +191,23 @@ EOF
     return 0
 }
 
+# rk_official_skip <一句话说明> —— 官方档（build-official.yml 往 compile.sh 传
+# RK_OFFICIAL=yes；上游 lib/functions/cli/utils-cli.sh:17-37 的 parse_cmdline_params()
+# 对 KEY=VALUE 不做键白名单，合法键名 declare -g 进环境，见 :146）跳过【本仓新增的软件
+# 定制】hook。硬件启动前提（DTB/overlay、u-boot 选择与补丁、串口/显示这类缺了就无输出或
+# 黑屏的启动参数）与只写日志的自检都不跳过。分类口径见 README「维护约定」。
+# 返回 0 = 调用方应当立刻 return 0；返回 1 = 照常执行。
+function rk_official_skip() {
+    [[ "${RK_OFFICIAL:-no}" == "yes" ]] || return 1
+    display_alert "$BOARD" "官方档(RK_OFFICIAL=yes)：跳过本仓软件定制 [${1}]" "info"
+    return 0
+}
+
 # ===== First Boot Script: hold-kernel.sh =====
 function post_family_tweaks__neardi_lz200_first_boot() {
+    # 官方档跳过：apt-mark hold 内核 + 清空重建 /etc/machine-id 都是本仓的软件定制，
+    # 副作用大（首启会改包管理状态、换 machine-id），官方档镜像保持上游默认行为。
+    rk_official_skip "首启 hold 内核脚本 + 重置 machine-id（写 /usr/local/sbin/hold-kernel.sh 等）" && return 0
     display_alert "$BOARD" "Setting up first boot script hold-kernel.sh" "info"
 
     # Create hold-kernel.sh script
@@ -383,6 +402,9 @@ EOF
 
 # Optional: Add kernel command line tweaks for Bluetooth stability
 function post_family_tweaks__neardi_lz200_cmdline() {
+    # 官方档跳过：这是本仓为蓝牙稳定性加的调优参数（且本板走 boot.cmd，extlinux.conf
+    # 常态不存在，hook 平时空转），不属于「缺了就不开机」的启动前提。
+    rk_official_skip "蓝牙稳定性内核命令行调优（sed extlinux.conf 加 btusb/bluetooth 参数）" && return 0
     display_alert "$BOARD" "Adding kernel cmdline for Bluetooth stability" "info"
     
     # Add to boot script if using extlinux

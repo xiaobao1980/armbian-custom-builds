@@ -19,6 +19,10 @@ name: Build Armbian Official (最小定制)
 #      另外上游全仓不存在 DEFAULT_RELEASE 这个键，RELEASE 没有回落可依赖。
 #    · 不建默认用户、不设口令、不配自动登录 → 首启跑【官方 armbian 设置向导】
 #    · 不注入 overlay / customize-image.sh / 板级扩展 / 中文桌面 / 播放器硬解栈 / DTB 过滤
+#    · 板卡 .csc/.conf 末尾追加的【软件定制类】post_family_tweaks hook 靠传 RK_OFFICIAL=yes
+#      让 hook 自己跳过（硬件启动前提类照常执行）。官方档同步的是整份板卡定义文件，
+#      没这个标记就会把 udev 改名 / journald 持久化 / 串口参数之类一起带进「官方档」镜像
+#      —— 2026-11-29 首次实跑就在日志里看到了 cm3588-nas 的三条 hook。
 #    · 不读 boards/<b>/build.env（那里是本仓的定制默认值）
 #
 #  ⚠️ 非桌面（server/minimal）默认多带两条【可用性】扩展，勾选 non_desktop_tools 关掉即可
@@ -481,7 +485,18 @@ jobs:
           ARGS="${ARGS} ENABLE_EXTENSIONS=${OFFICIAL_EXT}"
           echo "extensions=${OFFICIAL_EXT}" >> "$GITHUB_OUTPUT"
 
-          # ---- 6. 压缩格式 ----
+          # ---- 6. 档位标记：告诉板卡定义文件「这是官方档，别施加板级软件定制」 ----
+          # 官方档同步的是整份 config/boards/<板>.{csc,conf}，里面追加的 post_family_tweaks__*
+          # 会往镜像里写本仓的软件定制（udev 改名、journald 持久化、串口/显示/音频/蓝牙配置），
+          # 那就不叫「与官方下载站对拍」了。上游 parse_cmdline_params()
+          # （lib/functions/cli/utils-cli.sh:17-37）对 KEY=VALUE 不做白名单，键名合法即
+          # declare -g 进环境（:146），所以这些 hook 能直接读到本变量。
+          # 约定：硬件启动前提（装 DTB/overlay、u-boot 选择与补丁）不看本变量、照常执行；
+          #       软件定制类 hook 见 RK_OFFICIAL=yes 就跳过并打一行日志。
+          # 另外四条入口不传本变量 → 行为与以前完全一致。
+          ARGS="${ARGS} RK_OFFICIAL=yes"
+
+          # ---- 7. 压缩格式 ----
           case "${IN_COMPRESS}" in
             7z)   COMPRESS="sha,img,7z" ;;
             none) COMPRESS="sha,img"    ;;

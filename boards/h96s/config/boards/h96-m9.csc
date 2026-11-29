@@ -101,8 +101,20 @@ function pre_config_uboot_target__h96_max_m9_boot_order() {
 	regular_git diff -u include/configs/rockchip-common.h || true
 }
 
+# rk_official_skip <一句话说明> —— 官方档（build-official.yml 往 compile.sh 传
+# RK_OFFICIAL=yes；上游 parse_cmdline_params() 不做键白名单，合法键名 declare -g 进环境）
+# 跳过【本仓新增的软件定制】hook。硬件启动前提（install_dtbs、cma_reserve 这类缺了就
+# 黑屏/无输出的启动参数）与 u-boot 阶段的补丁不跳过。口径见 README「维护约定」。
+# 返回 0 = 调用方应当立刻 return 0；返回 1 = 照常执行。
+function rk_official_skip() {
+	[[ "${RK_OFFICIAL:-no}" == "yes" ]] || return 1
+	display_alert "$BOARD" "官方档(RK_OFFICIAL=yes)：跳过本仓软件定制 [${1}]" "info"
+	return 0
+}
+
 # 音频命名：HDMI / HT5010(模拟) / SPDIF（udev 层提示；桌面显示名由 WP conf 负责）
 function post_family_tweaks__h96_max_m9_naming_audios() {
+	rk_official_skip "声卡显示名重命名（写 /etc/udev/rules.d/90-naming-audios.rules）" && return 0
 	display_alert "$BOARD" "Renaming H96 Max M9 audio" "info"
 
 	mkdir -p $SDCARD/etc/udev/rules.d/
@@ -114,6 +126,7 @@ function post_family_tweaks__h96_max_m9_naming_audios() {
 
 # TV 盒子禁用休眠（避免遥控器唤醒问题）
 function post_family_tweaks__h96_max_m9_disable_suspend() {
+	rk_official_skip "禁用休眠（写 /etc/systemd/sleep.conf.d/nosuspend.conf）" && return 0
 	display_alert "$BOARD" "Disabling suspend and hibernation" "info"
 
 	mkdir -p "${SDCARD}"/etc/systemd/sleep.conf.d
@@ -132,6 +145,9 @@ function post_family_tweaks__h96_max_m9_disable_suspend() {
 # 注意：同时创建手动 wants 符号链接做兜底——即使 chroot systemctl 不可用
 # 或本钩子先于 overlay 复制执行，dangling symlink 在文件就位后依然生效。
 function post_family_tweaks__h96_m9_enable_bluetooth() {
+	# 与 deploy_config_files 同进同退：service 文件是那个 overlay 提供的，
+	# 只跳 enable 会在 multi-user.target.wants 里留一个 dangling 链接。
+	rk_official_skip "板载蓝牙（AIC8800D80, ttyS4）开机自启" && return 0
 	display_alert "$BOARD" "Enabling on-board Bluetooth service (ttyS4)" "info"
 
 	if [[ -x "$SDCARD/bin/systemctl" ]]; then
@@ -187,6 +203,8 @@ function post_family_tweaks__h96_m9_cma_reserve() {
 # 同名 hook 按后缀名排序执行（extensions.sh），本 hook 排在
 # disable_suspend / enable_bluetooth / install_dtbs / naming_audios / xorg_panfrost 之前。
 function post_family_tweaks__h96_m9_deploy_config_files() {
+	# 本板音频/蓝牙/友好名的文件都从这里进镜像，enable_bluetooth 依赖它，两条一起跳。
+	rk_official_skip "userpatches/h96-m9-configure 整目录进 rootfs" && return 0
 	display_alert "$BOARD" "Deploying userpatches/h96-m9-configure into rootfs" "info"
 
 	local conf="${SRC}/userpatches/h96-m9-configure"
@@ -274,6 +292,7 @@ XORG_EOF
 # 国内链路不稳，历史上正是 add-apt-repository 抛 ssl.SSLEOFError 打挂过构建。
 # ---------------------------------------------------------------------------
 function post_family_tweaks__h96_m9_vpu_stack() {
+	rk_official_skip "rockchip-multimedia PPA 与硬解软件栈" && return 0
 	# 门控：只有 rk35xx + vendor + noble 的桌面镜像才装（CLI 无消费方）
 	[[ "${BOARDFAMILY:-}" != "rk35xx" ]] && return 0
 	[[ "${BRANCH:-}" != "vendor" ]] && return 0
