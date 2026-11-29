@@ -52,6 +52,9 @@
 #      写 /etc/asound.conf 把 ALSA default 指向目标卡，卡号同样按 ID_PATH 关键字
 #      探测而不是写死 0/1/2；目标卡没有播放 PCM 时拒绝切换（cm3588-nas 的
 #      hdmiin 就是纯采集卡，切过去必然没声）。
+#      顺带 best-effort 补装 alsa-utils：无桌面 rootfs 里 amixer / aplay / speaker-test
+#      不一定在，缺了它们 `audio-switch test` 只能报「无 mpv / speaker-test」，
+#      HT5010 那两条路由开关也读不到值。装不上只 warn，不阻断构建。
 #      **不预设默认出口**：NAS/展厅要 HDMI 还是耳机取决于接法，出厂写死容易猜错，
 #      装机后跑一次 `sudo audio-switch hdmi`（或 3.5）即可，`audio-switch list` 看候选。
 #
@@ -66,12 +69,20 @@
 #
 #  可移植性：只依赖 udevadm + systemd；桌面侧按 WirePlumber 实际版本选语法，
 #      没装 WirePlumber（纯 PulseAudio / 纯 ALSA）时只落 udev 规则，不报错。
-#      与 SoC/板型、X11/Wayland、是否启用中文扩展无关；未识别的声卡原样保留。
+#      无桌面档（audio-switch）与 SoC/板型/内核分支/发行版无关，任何板可启用；
+#      桌面档的命名表只在 LINUXFAMILY=rk35xx|rockchip-rk3588 放行（见 prepare_config）。
+#      未识别的声卡原样保留。
 # =============================================================================
 
 function extension_prepare_config__audio_friendly_names() {
-	[[ "${LINUXFAMILY:-}" =~ ^(rk35xx|rockchip-rk3588)$ ]] || return 1
-	return 0
+	# 无桌面档只用 audio-switch：卡号/卡名全在运行期按 /sys/class/sound + ID_PATH 现探测，
+	# 与家族无关，任何板都能安全启用（没声卡时 list 是空的，不会误伤）。
+	# 桌面档的友好命名表是按 rk35xx / rk3588 各板 DTS 的 sound 节点名逐个整理的，
+	# 别的家族继续挡住 —— 免得在无关板上凭空多装一个开机 oneshot 和 libcanberra 包。
+	# ⚠️ 这里的返回码是硬闸门：上游 lib-extensions.sh 对「写进 ENABLE_EXTENSIONS 但
+	#    prepare_config 判为不可用」的扩展是 exit_with_error 直接终止构建，不是跳过。
+	[[ "${BUILD_DESKTOP:-no}" != "yes" ]] && return 0
+	[[ "${LINUXFAMILY:-}" =~ ^(rk35xx|rockchip-rk3588)$ ]]
 }
 
 function post_armbian_repo_customize_image__audio_friendly_names() {
@@ -468,6 +479,27 @@ case "${1-}" in
 esac
 AUDIOSWITCH
 		chmod 755 "${SDCARD}/usr/local/bin/audio-switch"
+
+		# -----------------------------------------------------------------
+		# 无桌面档的 ALSA 工具：server/minimal rootfs 不保证带 alsa-utils，缺了它
+		# amixer / aplay / speaker-test 都没有 —— `audio-switch test` 只能报「无测试
+		# 手段」，HT5010 的 numid=31/3 路由开关也读不到（status 会显示假阳性）。
+		# 与 libcanberra-pulse 同一套路：best-effort，装不上只 warn 不阻断构建。
+		# -----------------------------------------------------------------
+		if [[ "${ALSA_UTILS:-yes}" == "yes" ]]; then
+			if chroot_sdcard "dpkg -s alsa-utils" >/dev/null 2>&1; then
+				display_alert "Extension: ${EXTENSION}" "alsa-utils 已在镜像内，跳过" "debug"
+			else
+				if ! chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends alsa-utils"; then
+					display_alert "Extension: ${EXTENSION}" "apt-get update 后重试 alsa-utils" "warn"
+					chroot_sdcard "apt-get update -qq" ||
+						display_alert "Extension: ${EXTENSION}" "apt-get update 失败（源不通？），继续试已缓存的包" "warn"
+					if ! chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends alsa-utils"; then
+						display_alert "Extension: ${EXTENSION}" "alsa-utils 没装上：audio-switch 仍可用，但 test/status 的 amixer 部分会缺；装机后补一次 sudo apt-get install -y alsa-utils" "warn"
+					fi
+				fi
+			fi
+		fi
 	fi
 
 	# ---------------------------------------------------------------------

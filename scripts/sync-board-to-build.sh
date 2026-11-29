@@ -6,7 +6,8 @@
 # 用法: sync-board-to-build.sh <board> <armbian-build-dir> [profile]
 #   profile=full     （默认）本仓全量定制：config + patch + userpatches 整棵 + 公共扩展全部
 #   profile=official 官方档：只同步【板级硬件定义】(config/ + patch/ + userpatches/kernel/
-#                    + userpatches/u-boot/) 与白名单里的两个公共扩展；
+#                    + userpatches/u-boot/) 与白名单里的四个公共扩展（中国化两件套 +
+#                    非桌面两件套，后者由 workflow 决定是否启用）；
 #                    overlay / customize-image.sh / 板级扩展 / build.env 一律不进树。
 #                    给 build-official.yml 用 —— 那里的目标是「除时区/校时/中国源之外
 #                    与官方 armbian 无差异」，而板级 DTS/内核补丁是这块板能否启动的前提，
@@ -26,7 +27,11 @@ esac
 
 # official 档白名单
 OFFICIAL_HW_DIRS=(config patch userpatches/kernel userpatches/u-boot)
-OFFICIAL_EXTENSIONS=(cn-timezone.sh ntp-boot-sync.sh)
+# 中国化两件套 + 非桌面两件套。后两条只在 workflow 传 ENABLE_EXTENSIONS 时才生效：
+# 框架只 source 树里的扩展文件、按 ENABLE_EXTENSIONS 决定 call 哪些 hook，未启用的
+# 扩展不会进镜像（与 full 档「整棵 common/extensions 拷进树」同一语义）。
+# 这样 official 档切 desktop / server 不必改同步脚本，白名单也保持成一条可核对的静态清单。
+OFFICIAL_EXTENSIONS=(cn-timezone.sh ntp-boot-sync.sh usb-automount.sh audio-friendly-names.sh)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="${REPO_ROOT}/boards/${BOARD}"

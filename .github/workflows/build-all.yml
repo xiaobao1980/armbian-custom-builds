@@ -262,6 +262,15 @@ jobs:
           add_ext() { case ",${EXTS}," in *",$1,"*) ;; *) EXTS="${EXTS:+${EXTS},}$1" ;; esac; }
           add_ext cn-timezone
           add_ext ntp-boot-sync
+          # 非桌面（server / minimal）追加两条，理由与标准版 build-image.yml 逐字一致：
+          #   usb-automount        —— 无桌面卷管理器，U 盘插上原本不会自动挂载
+          #   audio-friendly-names —— 无桌面分支只装 /usr/local/bin/audio-switch（切 ALSA
+          #                          出口）；板级 build.env 已配的靠 add_ext 去重
+          # 矩阵版按各板 build.env 决定桌面/非桌面，故这里跟着 BUILD_DESKTOP 判。
+          if [ "${BUILD_DESKTOP}" != "yes" ]; then
+            add_ext usb-automount
+            add_ext audio-friendly-names
+          fi
           if [ -n "${EXTS}" ]; then ARGS="${ARGS} ENABLE_EXTENSIONS=${EXTS}"; fi
           echo "args=${ARGS}" >> "$GITHUB_OUTPUT"
           echo "release=${RELEASE}" >> "$GITHUB_OUTPUT"

@@ -15,12 +15,23 @@ name: Build Armbian Official (最小定制)
 #    · 不注入 overlay / customize-image.sh / 板级扩展 / 中文桌面 / 播放器硬解栈 / DTB 过滤
 #    · 不读 boards/<b>/build.env（那里是本仓的定制默认值）
 #
+#  ⚠️ 非桌面（server/minimal）默认多带两条【可用性】扩展，勾选 non_desktop_tools 关掉即可
+#     回到「只剩中国化三件套」的纯基线：
+#       · usb-automount        —— server 档没有桌面卷管理器，U 盘/移动硬盘插上原本只出现
+#                                 /dev/sdb1 而没人 mount；扩展落 udev 规则 + 挂载助手 +
+#                                 开机补挂服务，挂到 /mnt/usb[-卷标]，拔掉自动卸载。
+#       · audio-friendly-names —— 无桌面分支只装 /usr/local/bin/audio-switch，用来切 ALSA
+#                                 默认出口（3.5 / hdmi / hdmi1 / it6621 / dp / spdif）。
+#     这两条与发行版、板型无关；桌面上都不启用（音频出口归 PipeWire，存储归桌面卷管理器）。
+#     做「与官方下载站对拍」时请关掉本开关 —— 关掉后只剩中国化三件套，存储与音频都交回官方默认行为。
+#
 #  与另外四条入口的差别
 #    build-image.yml   标准版：读 build.env、全套板级扩展、有用户表单
 #    build-x11.yml     X11 桌面定制版（rkmpp-mpv + chromium-rkmpp + 中文桌面）
 #    build-wayland.yml Wayland 桌面定制版（同上，会话换成 Wayland）
 #    build-all.yml     矩阵批量版
-#    本文件            官方档：除时区/校时/中国源之外与官方无差异，用来做基线与对照
+#    本文件            官方档：除时区/校时/中国源（+ 非桌面两件套，可关）之外与官方无差异，
+#                      用来做基线与对照
 #
 #  ⚠️ 仍然同步「板级硬件定义」：config/（板卡 .csc/.conf）、patch/、
 #     userpatches/kernel/（本仓自制 DTS）、userpatches/u-boot/。这几样不是软件定制，
@@ -59,6 +70,12 @@ on:
           - server
           - minimal
           - desktop
+
+      non_desktop_tools:
+        description: "非桌面增强: USB 自动挂载 + audio-switch 音频出口切换 (仅 system_type=server/minimal 生效; 要做纯官方基线对照就关掉)"
+        type: boolean
+        required: false
+        default: true
 
       desktop_environment:
         description: "桌面环境 (仅 system_type=desktop 有效; xfce=官方默认; armhf 板只有 xfce/cinnamon/mate/lxqt/i3-wm 可用)"
@@ -219,12 +236,16 @@ jobs:
           IN_BOARD: ${{ inputs.board }}
         run: bash scripts/sync-board-to-build.sh "${IN_BOARD}" armbian-build official
 
-      - name: 核对注入范围 (扩展树里只应有 cn-timezone + ntp-boot-sync)
+      - name: "核对注入范围 (扩展树只应有中国化两件套 + 非桌面两件套, 后者按需启用)"
         run: |
           set -euo pipefail
           cd armbian-build/userpatches/extensions
           got="$(ls -1 | LC_ALL=C sort | paste -sd, -)"
-          want="cn-timezone.sh,ntp-boot-sync.sh"
+          # 树里放 4 个文件、由 ENABLE_EXTENSIONS 决定启用哪几个：官方档的 sync 白名单是
+          # 静态的，而 system_type=desktop 时不该带 usb-automount / audio-friendly-names。
+          # 未启用的扩展文件框架只是 source 进命名空间（函数不被 call），不会进镜像 ——
+          # 与另外四条入口「整棵 common/extensions 拷进树」是同一套语义。
+          want="audio-friendly-names.sh,cn-timezone.sh,ntp-boot-sync.sh,usb-automount.sh"
           if [ "${got}" != "${want}" ]; then
             echo "::error::官方档扩展树内容与白名单不符: 实际 ${got} / 应为 ${want}"
             exit 1
@@ -252,7 +273,7 @@ jobs:
           IN_REF: ${{ inputs.build_ref }}
           IN_TAG: ${{ inputs.cache_tag }}
           KU_HASH: ${{ hashFiles(format('boards/{0}/config/**', inputs.board), format('boards/{0}/patch/**', inputs.board), format('boards/{0}/userpatches/kernel/**', inputs.board), format('boards/{0}/userpatches/u-boot/**', inputs.board)) }}
-          ROOTFS_HASH: ${{ hashFiles('common/extensions/cn-timezone.sh', 'common/extensions/ntp-boot-sync.sh', 'scripts/**') }}
+          ROOTFS_HASH: ${{ hashFiles('common/extensions/cn-timezone.sh', 'common/extensions/ntp-boot-sync.sh', 'common/extensions/usb-automount.sh', 'common/extensions/audio-friendly-names.sh', 'scripts/**') }}
         run: |
           set -euo pipefail
           [[ "${IN_TAG}" =~ ^[0-9]+$ || -z "${IN_TAG}" ]] \
@@ -344,6 +365,7 @@ jobs:
         env:
           IN_BOARD: ${{ inputs.board }}
           IN_SYS: ${{ inputs.system_type }}
+          IN_NDT: ${{ inputs.non_desktop_tools }}
           IN_DE: ${{ inputs.desktop_environment }}
           IN_TIER: ${{ inputs.desktop_tier }}
           IN_KB: ${{ inputs.kernel_branch }}
@@ -394,9 +416,18 @@ jobs:
           RELShown="${IN_REL}"; [ "${RELShown}" = "default" ] && RELShown="板卡默认"
           KBShown="${IN_KB}";    [ "${KBShown}" = "default" ] && KBShown="板卡默认(KERNEL_TARGET 首项)"
 
-          # ---- 4. 扩展：只有中国化两件套 ----
+          # ---- 4. 扩展：中国化两件套（+ 非桌面可选两件套） ----
           # 官方档【不读 build.env】，所以这里给的是全量而非叠加，不含任何板级/播放器/中文桌面扩展。
-          ARGS="${ARGS} ENABLE_EXTENSIONS=cn-timezone,ntp-boot-sync"
+          #   usb-automount        —— server/minimal 没有桌面卷管理器，U 盘插上原本不会挂载
+          #   audio-friendly-names —— 无桌面分支只装 /usr/local/bin/audio-switch（切 ALSA 出口）
+          # 关掉 non_desktop_tools 就是「只剩中国化三件套」的纯基线，用来和官方下载站对拍。
+          # 桌面档不加这两条：音频出口归 PipeWire/WirePlumber，hw: 直连反而绕开它。
+          OFFICIAL_EXT="cn-timezone,ntp-boot-sync"
+          if [ "${BUILD_DESKTOP}" != "yes" ] && [ "${IN_NDT}" = "true" ]; then
+            OFFICIAL_EXT="${OFFICIAL_EXT},usb-automount,audio-friendly-names"
+          fi
+          ARGS="${ARGS} ENABLE_EXTENSIONS=${OFFICIAL_EXT}"
+          echo "extensions=${OFFICIAL_EXT}" >> "$GITHUB_OUTPUT"
 
           # ---- 5. 压缩格式 ----
           case "${IN_COMPRESS}" in
@@ -419,6 +450,7 @@ jobs:
           S_MODE: ${{ inputs.kernel_uboot_mode }}
           S_TAG: ${{ inputs.cache_tag }}
           S_ARGS: ${{ steps.args.outputs.args }}
+          S_EXT: ${{ steps.args.outputs.extensions }}
           S_KB: ${{ steps.args.outputs.branch }}
           S_REL: ${{ steps.args.outputs.release }}
         run: |
@@ -427,6 +459,10 @@ jobs:
           BASELINE="${S_TAG}"; [ -n "${S_TAG}" ] || BASELINE="最新"
           DESK=""
           [ "${S_SYS}" = "desktop" ] && DESK="   桌面: ${S_DE}/${S_TIER}"
+          EXTRA="（其余同官方）"
+          case ",${S_EXT}," in
+            *,usb-automount,*) EXTRA="+ USB 自动挂载 + audio-switch（其余同官方）" ;;
+          esac
           cat <<EOF
           ┌────────────────────────────────────────────┐
             板卡        : ${S_BOARD}   [官方档]
@@ -435,7 +471,8 @@ jobs:
             发行版      : ${S_REL}
           构件模式    : ${S_MODE}   历史基线: ${BASELINE}
           ──────────────────────────────────────────────
-          定制内容    : 中国时区 + 开机强制 NTP 校时 + 中国 apt 源（其余同官方）
+          定制内容    : 中国时区 + 开机强制 NTP 校时 + 中国 apt 源 ${EXTRA}
+          启用扩展    : ${S_EXT}
           最终参数: ${S_ARGS}
           EOF
 

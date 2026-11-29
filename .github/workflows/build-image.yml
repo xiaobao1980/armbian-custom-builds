@@ -469,6 +469,21 @@ jobs:
           add_ext() { case ",${EXT}," in *",$1,"*) ;; *) EXT="${EXT:+${EXT},}$1" ;; esac; }
           add_ext cn-timezone
           add_ext ntp-boot-sync
+          # ---- 非桌面（server / minimal）专属两条 ----
+          #   usb-automount        —— server 档没有桌面卷管理器（thunar-volman / GNOME Files
+          #                          都不存在），U 盘插上只有设备节点、没人去 mount。扩展落
+          #                          udev 规则 + 挂载助手 + 开机补挂服务，挂到 /mnt/usb[-卷标]。
+          #   audio-friendly-names —— 无桌面分支装 /usr/local/bin/audio-switch 切 ALSA 出口
+          #                          （3.5/hdmi/hdmi1/it6621/dp/spdif + list/status/test）。
+          #                          六块板的 build.env 本来就启用了它，这里靠 add_ext 去重，
+          #                          只为把 aio-3288c（LINUXFAMILY=rockchip）也带上。
+          # 桌面档不追加：那边由 PipeWire/WirePlumber 管出口，hw: 直连反而会绕过它。
+          # ⚠️ 追加的扩展必须在 prepare_config 里可用，否则上游直接 exit_with_error
+          #    （audio-friendly-names 的无桌面档已放开家族闸门，见其函数内注释）。
+          if [ "${BUILD_DESKTOP}" != "yes" ]; then
+            add_ext usb-automount
+            add_ext audio-friendly-names
+          fi
           { [ -n "${IN_USER}" ] || [ -n "${IN_RPASS}" ]; } && add_ext default-user
           # default-user 在 chroot 里 useradd -m 建的家目录会被框架的
           # create_image_from_sdcard_rootfs 用 --exclude="/home/*" 丢掉

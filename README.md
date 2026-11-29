@@ -8,7 +8,7 @@
 
 | 板卡 | SoC | BOARDFAMILY | 默认 BRANCH/RELEASE | 关键定制 |
 |---|---|---|---|---|
-| `aio-3288c` | RK3288 | rockchip | edge / noble | add-board DTS、WK2124 SPI-UART（RS232+RS485）、dwc2 host 修复、wk2xxx extension |
+| `aio-3288c` | RK3288 | rockchip | edge / noble | add-board DTS、WK2124 SPI-UART（RS232+RS485）、dwc2 host 修复、wk2xxx extension。`build.env` 出厂是桌面向（xfce），出 **server / minimal** 时 workflow 会追加 `usb-automount` + `audio-friendly-names` —— 后者原先的家族门控会把它挡掉（`rockchip` 不在 `rk35xx|rockchip-rk3588` 里）从而 `exit_with_error` 终止构建，2026-11-29 已按档放开：无桌面向不限家族（见「板上运维」） |
 | `h96s` | RK3576 | rk35xx | vendor / noble | 目录名 `h96s`，实际 `BOARD=h96-m9`。2026-08-29 golden 基线：9999 DTS 补丁、SAI TDM lanes 修复、`h96-m9-configure`（音频/蓝牙/VPU）经 .csc hook 部署。启用 `audio-friendly-names`：声卡按 `ID_PATH` 起中文名（ht5010 → 「3.5mm 耳机输出」）并补装 `libcanberra-pulse`（桌面「设置 → 声音 → 测试」的事件音后端） |
 | `am60-sa12` | RK3588 | rockchip-rk3588 | vendor / bookworm | rk3588-am60-sa12 DTS（kernel+u-boot）、tcpci_et7303.ko、触控/HDMI/RT5616 全套 overlay。`audio-friendly-names` 在无头模式下只装 `audio-switch`：本板显示经 HDMI0 出 4K30，有出声能力的出口是 HDMI0/HDMI1/DP/IT6621 桥，ALSA 默认落到哪张卡取决于内核注册顺序，没声就 `sudo audio-switch hdmi`（或 `hdmi1` / `dp` / `it6621`）切一次，`audio-switch list` 看候选；出厂不预设默认出口。**`3.5` 目标在本板切不动也不该切**：3.5mm 那路是 MS4344，DTS 用 `rockchip,dummy-codec` 占位（声卡注册、PCM 也在，但不会真出声，2026-09-11 v6 起已知限制）。overlay 里原先那套 RT5616 件（init 脚本 + service、UCM2 `Rockchip/rk3588-rt5616/`、WirePlumber `51-rt5616-default.lua/.conf`）**抬头写的是 CM3588-NAS，是照 cm3588-nas 抄来的**，本板 DTS 没有 rt5616 节点 → 全是死件；其中仍在起作用的是把 hdmi*/dp* 改名并统一压低优先级那段，会盖过 `audio-friendly-names` 的显示名。2026-11-25 判定后删除，本板也不再启用 `rt5616-audio-route`（那颗芯片只有 cm3588-nas 有） |
 | `neardi-lz120` | RK3568 | rk35xx | vendor / bookworm | Neardi LZ120 工业底板，**无头服务端**。上游 armbian 没有这块板：`config/boards/neardi-lz120.csc` 是厂商件（1-12 行逐字节照抄 + provenance 头），U-Boot 的 defconfig/dts 走 `userpatches/u-boot/legacy/u-boot-radxa-rk35xx/{defconfig,dt}`。四个内核补丁：`0001-lz120-dts`（厂商 DTS 全套；已把 `&pwm7` 红外接收器改 `disabled` —— 它和 4G 电源 `en_4G` 抢同一个 `gpio0_C6`，开机刷 `Error applying setting`；已把 `&vp0`/`&vp1` 的 `cursor-win-id` 从厂商的 `CLUSTER0`/`CLUSTER1` 改成 `ESMART0`/`ESMART1` —— rk3568 的 cluster 窗在驱动里 `format_modifiers_afbc_no_linear_mode` 只报 AFBC 不含 linear，而 GNOME/mutter 的光标缓冲是 GBM linear AR24，`drm_atomic_check_only` 报 `invalid pixel format AR24 ... modifier 0x0` 把 mutter 那笔「CRTC+主平面+游标」整笔拒掉，症状是「原生 HDMI 无信号 + 看不见光标」而另一路照常出桌面；厂商全系 rk3568/rk3566 板都这么写，但自家图形栈光标走 AFBC 且 SDK 默认只开 hdmitx1 单屏，所以从没踩到。2026-11-24 板上实测定根因）；同补丁另新增 `rk3568-neardi-lz120-linux-hdmi1.dts` —— 整份只是 `#include` 基础那份 + `route_dsi0`/`dsi0`/`lt8912` 三个 `status = "disabled"`，两份 dtb 反编译 diff 恰好只有这三行（源码机 dtc 核对），`dtb-y` 里两份都注册）、`0002-lz120-lt8912-driver`（DSI→HDMI 桥：1080p vtotal 必须 1125，panel 节点必须带 `dsi,no-dcs-backlight`）、`0003-lz120-hdmiin`（RK628 HDMI-IN；手上这块板 U1000 是**空 BGA 焊盘**没贴片，i2c3 全总线 NACK 属预期，贴片板若不通先把中断脚改回厂商 4.19 的 `&gpio0 RK_PB7`；`hdmiin-sound` 已置 `status = "disabled"` —— 采集卡是 `rockchip,trcm-sync-tx-only` 的 symmetric-rate dummy codec，`rockchip,capture-only` 属性 simple-card 根本不解析，PCM 仍带 playback 子流，任何播放侧 `hw_params` 都被拒成 -22 并无限刷屏（实测 card2 播放 write EIO、采集 read EIO）；视频采集走 `/dev/video*` + media0，与这条 i2s 通路无关，关掉只砍伴音）、`0004-lz120-lt8912-hpd`（把 Tx2 的实际插拔接进 DRM。链路性质：DSI→LT8912 在 DRM 里算「面板」而不是可探测连接器 —— `dw_mipi_dsi_connector_detect()` 只在 `next_bridge` 带 `DRM_BRIDGE_OP_DETECT` 时才往下问，而那颗桥是纯 i2c 器件、不在 bridge 链上，于是恒 `connected`。补丁打开 0002 里厂商留着没编的 `LT8912_HDP_CHECK`，1s 轮询桥寄存器 `0xC1` bit7 = 接收端 5V/HPD（207 板实测：插显示器 `0xfc`、拔线 `0x00`；dts 里那根 `irq-gpio` = gpio2_C5 两种状态都恒高，**不能**当判据；`i2c-4` 上 `0x50` 读不到 EDID，桥的 DDC 没透出，模式仍取 dts 那份 1080p timing）：插入 → 复位桥再起流，拔出 → 停输出，跳变后 `drm_kms_helper_hotplug_event()`；插入这一跳动哪几步由运行时档位 `/sys/module/lt8912/parameters/hpd_wake_action` 决定（`0`=不碰芯片只发事件 / `1`=出厂默认，rst 低 100ms → 释放 → 等满 1s → 补 `0x09=0xff`/`0x0b=0x7c` → `enable(1)` / `2`=再补一次断电重上电与 `get_chipid`），换档后完整拔插一次即生效。r29/r30 出厂镜像板上实测：不接 `disconnected`、接上自动 `connected` 并长出第二条，**冷启动两路都接不抖**；从插入到出图约 2~3s。遗留「热插唤醒后 Tx2 画面底部抖」到 r31 收口成已知问题、不再追：三档 0/1/2 各走一次完整拔插全抖、只接 Tx2 单屏冷启动不抖但同样拔插后抖、抖动时 KMS 状态里 vp1 与平面还是 1920x1080 1:1 —— 于是「唤醒线程动哪几步」「双屏并发时钟」「vp1 dclk」「桌面重排」「`standby_cfg` 那 6 笔寄存器残留」和更早的「复位后 0 等待 → 首笔 `0xb2` NACK」全部排除，站得住的只剩「Tx2 被关掉再重新起流之后才抖」；现场按开机前接好屏规避，已经抖了只能重启恢复（重新拔插不自愈），未试方向留档在 csc。r31 另记一条：登录界面落在 Tx2（进桌面后主屏回 Tx1）—— greeter 归 gdm3 自己的 mutter 管，hook 的 greeter 入口是 lightdm，没覆盖到；「系统设置 → 显示器」里 Tx2 顶着「内置显示器」排第一这条**本轮没改** —— 标签只由 connector_type 决定，把它报成 HDMIA 会让 VOP2 的 `vop2_crtc_mode_fixup()` 命中 DP/HDMI 分支、跳过 vp1 的 dclk 取整，属时序改动而非纯改名，单独一轮实测（评估见 csc「本地追加 6」）；同时让 `detect()` 改问新导出的 `lt8912_get_hpd()`、连接器补 `polled = POLL_CONNECT\|POLL_DISCONNECT` 兜「事件早于 DRM 绑定」那一档。两处都用 `IS_ENABLED(CONFIG_DRM_LONTIUM_LT8912)` 圈住，那颗 bool 只有本板 `lz120-kernel-config` 置 y，同 family 其它板编出来的代码与改动前逐字节相同；单屏 dtb 下整条补丁是惰性的（桥节点 disabled → 不 probe → `-ENODEV` → 走原分支）。细节见 csc「本地追加 6」）。板级扩展 `lz120-kernel-config` 置 `CONFIG_DRM_LONTIUM_LT8912=y`（0002 新增的 bool，Kconfig **无 default**，不置 y 就是 DSI 正常而 HDMI 全黑）与 `CONFIG_DRM_PANEL_SIMPLE=y`（上游 `=m`，模块探测晚于 DRM 初始化 → 首屏黑/花）；两者只作用于本板，不动全局 `linux-rk35xx-vendor.config`。串口 `console=ttyFIQ0` 由厂商 DTS 的 `chosen/bootargs` 提供，**不需要**别板那个 serialcon hook。M.2 槽 = PCIe3x2（`combphy2_psq`，与原生 `&sata2` 互斥，厂商 dtsi 已把后者 disabled），实测 ASM1166 六口 SATA HBA 跑满 Gen3 x2、ahci 正常枚举；WiFi/BT = RTL8852BS：WiFi 由内核 `rtl8852bs`（SDIO `024c:b852`）带起，固件 `armbian-firmware` 已含；**蓝牙不是**「固件到位就行」——它在 `&uart1` = `/dev/ttyS1`，设备树只有厂商 `bluetooth-platdata` 胶水节点、没有 `bluetooth` 子节点，且内核 `hci_uart` 没注册 Realtek 的 UART 协议（bluez `hciattach` 无 realtek 类型、`btrtl.ko` 只认 USB 的 `rtl8852cu`），所以没有工具就永远没有 `hci0`，GNOME 蓝牙开关点了只翻 rfkill 电源。出厂由 `post_family_tweaks__lz120_bluetooth` 部署 `userpatches/lz120-bt-attach/`（`rtk_hciattach` 二进制 —— **必须静态链接**：r27 出厂镜像上原先入库的是厂商外部预编译件，它按 Rockchip 构建机的新 glibc 链、要 `GLIBC_2.42`，而 noble 只有 2.39，结果是二进制根本 exec 不了，守护只能每轮报「attach 后 15s 内没等到 hci0」而看不出根因；重编命令与验真见 csc「本地追加 5」 + attach 脚本 + `lz120-bluetooth.service`）并 enable。attach 脚本是**常驻看门狗**而不是一次性动作，因为 patchram 下载到芯片 RAM、掉电即失效，而 UI 关开蓝牙 / `rfkill block` / suspend 回来走的都是 `bt_rfkill` 的断电重上电：之后 `hci0` 名字还挂着但芯片不回任何东西（`hciconfig hci0 up` → `Connection timed out (110)`、`power on` → `Failed`、`connect` → `br-connection-adapter-not-powered`），一次性 attach 既不会失败也不会重启进程，结果就是「开机能连、UI 关开一次之后永远连不上」。脚本按 `bt_default` 的 soft-block 边沿重 attach（用户正关着时一律不动，不抢开关），重 attach 成功后自己 `power on`（新注册的适配器 BlueZ 算未上电，而回连守护要等 `Powered: yes`）；开机第一步显式 `rfkill unblock`，因为 `bt_default` 出厂态就是 blocked，桌面版有人解、无头镜像没人解。脚本里 attach 前的 `rfkill block → 2s → unblock` 断电重上电同样是必需的，缺它整条 H5 握手超时（详见 csc「本地追加 5」）；源码留档 `userpatches/rtk-hciattach-src/`，不部署进镜像。**hci0 有了还不等于音箱会连上**：BlueZ 只对 HID 做 auto-connect，A2DP/HFP 必须有客户端主动 connect，所以本板 `build.env` 启用 `bluetooth-autoconnect`（`rk-bluetooth-autoconnect` 守护，20s 一轮补连 Paired 且音频类设备（授信不作默认门槛，`REQUIRE_TRUSTED=1` 可收紧））。板上端到端：冷启动 uptime 1 分钟内 attach → 上电 → `已自动回连 HUAWEI CM510`；UI 关开一次后 12s 内自愈并回连。CAN 侧另有 `post_family_tweaks__lz120_can_quiet`：`rk3568_can` 的 `rk3568_can_get_berr_counter` 是 netdev_dbg 且出厂内核默认给它开 dyndbg，can0/can1 即使 DOWN、总线空着，只要有人做 netlink 接口 dump 就每 ~8s 刷两行恒为 0 的计数；该模块没有 dyndbg 模块参数，只能加载后写 `dynamic_debug/control`，故走 modprobe `install` 钩子，接口与 CAN 功能都不动。**显示出厂默认双屏**：`BOOT_FDT_FILE` 保持厂商原值 `rockchip/rk3568-neardi-lz120-linux.dtb`（两只 HDMI 座都在）；单屏那份 `...-linux-hdmi1.dtb` 靠 `.csc` 的 `DTB_KEEP_EXTRA` 一起留在镜像里当兜底，两份切换都不用重烧。Tx2（DSI→LT8912）不是坏路，但桥没有 EDID 也没有 HPD，未打 `0004` 时 DRM 恒报 `DSI-1 connected 1920x1080`（驱动内部锁 720P，两边不一致），GNOME「显示器」里永远多一条点不动的幽灵屏 —— 解法是 `0004` 把插拔接进 detect/hotplug，**别在运行态关 DSI**（xrandr/GNOME 关会让 VOP2 软硬状态分叉、两屏全黑，2026-11-23 板上复现）。双屏那份 + `0004` 下：不接 Tx2 只有一条屏，接上自动多一条；要退回「内核根本不注册 Tx2」，`sudo sed -i 's\|^fdtfile=.*\|fdtfile=rockchip/rk3568-neardi-lz120-linux-hdmi1.dtb\|' /boot/armbianEnv.txt && sudo reboot`。**双屏那份下的主从**由 `post_family_tweaks__lz120_display_layout` 落盘（单屏那份或 Tx2 没接时，它按 `drm_status DSI-1` 自然早退）：开关文件 `/etc/default/lz120-display`（`LZ120_NATIVE_HDMI_PRIMARY=1`）+ `/usr/local/sbin/lz120-display-layout.sh`（GNOME 走 mutter `ApplyMonitorsConfig`、XFCE/X11 走 `xrandr`，都是「原生 HDMI 设 primary @(0,0)、LT8912 桥那路挪右侧扩展」并复核重放，因为会话起步时会被自己重排回出厂的重叠布局）+ autostart 与 lightdm `greeter-setup-script` 两个入口 |
@@ -45,6 +45,13 @@ common/extensions/
 │                          #   DP/耳机 不再全叫 "Built-in Audio"；udev 的 SOUND_DESCRIPTION 只有
 │                          #   PulseAudio 读，PipeWire 必须走 WirePlumber，且 0.4 Lua / 0.5 SPA-JSON
 │                          #   两套语法不通用）；无桌面镜像改装 /usr/local/bin/audio-switch 切 ALSA 出口
+│                          #   （顺带 best-effort 补装 alsa-utils，`aplay`/`amixer` 才在）。
+│                          #   家族闸门按档分：桌面向仍限 rk35xx|rockchip-rk3588（命名表是按这些板 DTS
+│                          #   整理的），无桌面向不限家族 —— audio-switch 是运行期探测 `/sys/class/sound`
+│                          #   卡 id，跟板子无关，所以 RK3288 的 aio-3288c 出 server 也能用
+├── usb-automount.sh       # 公共扩展：U 盘 / 移动硬盘插入自动挂载（无桌面镜像用）。udev add/remove
+│                          #   规则 + /usr/local/bin/usb-automount 挂载助手 + 开机补挂 service；
+│                          #   挂载点 /mnt/usb[-卷标]，日志 /var/log/usb-automount.log（见「板上运维」）
 ├── rt5616-audio-route.sh  # RT5616 耳机通路初始化（开机 oneshot，按卡名探测卡号）：这颗 codec
 │                          #   复位后 HPO 的输入源开关全断 —— 声卡在、播放不报错、Sink 都进 running
 │                          #   了，3.5mm 依旧完全无声（2026-11-25 cm3588-nas 冷启动实测，打开后左右正常）
@@ -60,7 +67,8 @@ docs/
 scripts/
 ├── sync-board-to-build.sh          # 只把选中板卡的 config/patch/userpatches + common/extensions 投放进 build 树
 │                          #   第 3 个参数 profile：full（默认，全量定制）| official（官方档：
-│                          #   只投 config/ + patch/ + userpatches/{kernel,u-boot}/ + 两个白名单扩展）
+│                          #   只投 config/ + patch/ + userpatches/{kernel,u-boot}/ + 四个白名单扩展，
+│                          #   即中国化两件套 + 非桌面两件套；启用哪几条仍由 ENABLE_EXTENSIONS 决定）
 └── fetch-prebuilt-rkmpp.sh         # 按【最终 RELEASE】选 rkmpp-stack 预编译 tag 拉到 build 树（四个 workflow 共用）
 ```
 
@@ -71,7 +79,7 @@ Actions 页面五个入口：
 1. **Build Armbian Image (单板)** — 下拉式参数（参照 ophub/amlogic-s9xxx-armbian 的交互），跑完在 Artifacts 下载 `*.img.xz`（保留 90 天）。
 2. **Build All Boards (矩阵)** — 全部已登记板卡并行矩阵构建（名单是 `build-all.yml` 里的 `ALL_LIST`，与 `boards/` 目录一一对应），可用 `boards` 输入筛选（如 `h96s,am60-sa12`）。该输入是自由文本，因此 matrix job 会拆逗号、去空格后**比对板卡白名单**：出现未知板卡名直接失败，不会带着它去拼 `boards/<x>/build.env` 路径。
 3. **Build Armbian Image (X11 定制版)** / 4. **(Wayland 定制版)** — 固定策略的开箱即用路线，详见下一节「定制版工作流」。
-5. **Build Armbian Official (最小定制)** — 官方档：只加中国时区 + 开机校时 + 中国源，其余按官方默认，见「定制版工作流」表末行。
+5. **Build Armbian Official (最小定制)** — 官方档：只加中国时区 + 开机校时 + 中国源，其余按官方默认；非桌面向默认再带 USB 自动挂载 + `audio-switch`（`non_desktop_tools` 可关），见「定制版工作流」表末行。
 
 单板手动触发的参数一览（全部为下拉，选 `default` 即回落该板 `build.env`）：
 
@@ -111,17 +119,21 @@ Actions 页面五个入口：
 
 | Workflow | 文件 | 固定策略 | 典型用法 |
 |---|---|---|---|
-| Build Armbian Image (单板) | `build-image.yml` | 全部可调（标准版）；2026-11-29 起同样提供 `user_name`/`user_password`/`root_password`/`user_groups`/`sudo_nopasswd`/`desktop_autologin` 六项，并自动追加 `cn-timezone` + `ntp-boot-sync`（`default-user` 按凭据非空追加）；**不带播放器硬解栈**，出的是纯 armbian 镜像 | 通用构建、server/NAS 镜像 |
-| Build All Boards (矩阵) | `build-all.yml` | 各板 `build.env`；桌面向一律 `DESKTOP_TIER=minimal`（6h 预算下省装包时间）并自动追加 `desktop-dm`；无头向同样追加 `cn-timezone` + `ntp-boot-sync` | 批量出图 |
+| Build Armbian Image (单板) | `build-image.yml` | 全部可调（标准版）；2026-11-29 起同样提供 `user_name`/`user_password`/`root_password`/`user_groups`/`sudo_nopasswd`/`desktop_autologin` 六项，并自动追加 `cn-timezone` + `ntp-boot-sync`（`default-user` 按凭据非空追加）；**选 `server` / `minimal` 时再追加 `usb-automount` + `audio-friendly-names`**（U 盘自动挂载 + `audio-switch` 命令行切音频出口，见「板上运维」）；**不带播放器硬解栈**，出的是纯 armbian 镜像 | 通用构建、server/NAS 镜像 |
+| Build All Boards (矩阵) | `build-all.yml` | 各板 `build.env`；桌面向一律 `DESKTOP_TIER=minimal`（6h 预算下省装包时间）并自动追加 `desktop-dm`；无头向同样追加 `cn-timezone` + `ntp-boot-sync`，并按各板 `build.env` 的 `BUILD_DESKTOP` 再补 `usb-automount`（`audio-friendly-names` 多数 rk35xx 板已在 build.env 列名，`add_ext` 会去重） | 批量出图 |
 | **Build Armbian Image (X11 定制版)** | `build-x11.yml` | 桌面强制 X11（xfce/cinnamon/mate/lxqt/i3-wm）+ `rkmpp-mpv`（mpv/ffmpeg-rockchip 零拷贝，默认会话模式）+ `chromium-rkmpp` + gdm3 `WaylandEnable=false` | neardi-lz200 / trixie 这类已验证的 X11 硬解板 |
 | **Build Armbian Image (Wayland 定制版)** | `build-wayland.yml` | 桌面强制 Wayland（gnome/kde-plasma/budgie）+ `chromium-rkmpp`（rockchip-multimedia PPA + pin1002，出厂即 +rkmpp 版）+ gdm3 `WaylandEnable=true`；**同时启用 `rkmpp-mpv`**，但经 `.rkmpp-mpv.env` 声明 `RKMPP_MPV_SESSION=wayland`，扩展据此不写 `WaylandEnable=false` | h96s / noble 这类 Wayland 板 |
-| **Build Armbian Official (最小定制)** | `build-official.yml` | 只做三件事：中国时区 + 每次开机强制 NTP 校时 + `DOWNLOAD_MIRROR=china`。选**系统类型（桌面 / 非桌面）**，其余全按官方默认：不传 BRANCH/RELEASE（交给板卡 `KERNEL_TARGET` / `DEFAULT_RELEASE`）、不建用户、不设口令、不配自动登录、不注入 overlay / `customize-image.sh` / 板级扩展 / 中文桌面 / 播放器硬解栈 / DTB 过滤，也**不读 `build.env`** | 与官方下载站对表、排查「是不是我们的定制惹的」时的对照组 |
+| **Build Armbian Official (最小定制)** | `build-official.yml` | 只做三件事：中国时区 + 每次开机强制 NTP 校时 + `DOWNLOAD_MIRROR=china`。选**系统类型（桌面 / 非桌面）**，其余全按官方默认：不传 BRANCH/RELEASE（交给板卡 `KERNEL_TARGET` / `DEFAULT_RELEASE`）、不建用户、不设口令、不配自动登录、不注入 overlay / `customize-image.sh` / 板级扩展 / 中文桌面 / 播放器硬解栈 / DTB 过滤，也**不读 `build.env`**。非桌面向默认多带 `usb-automount` + `audio-friendly-names` 两条**可用性**扩展（`non_desktop_tools` 开关，关掉后只剩中国化三件套，存储/音频全部交给官方默认行为） | 与官方下载站对表、排查「是不是我们的定制惹的」时的对照组 |
 
 > 🏛️ **官方档（`build-official.yml`）的两点说明**：
 > ① 它**仍然同步板级硬件定义**（`config/` + `patch/` + `userpatches/kernel/` + `userpatches/u-boot/`）——
 > 这几样不是软件定制，而是这块板在构建树里存在且能启动的前提：am60-sa12 / h96s / neardi-lz120 / neardi-lz200
 > 的 dtb 就是我们补丁加进去的，不带上刷进去直接黑屏。跳过哪些软件定制，同步脚本会逐条打印，
-> workflow 里还有一步「核对注入范围」硬保证扩展树里只有 `cn-timezone.sh` + `ntp-boot-sync.sh`、且没有 overlay/customize-image.sh。
+> workflow 里还有一步「核对注入范围」硬保证扩展树里只有中国化两件套 + 非桌面两件套共 4 个文件
+> （`cn-timezone.sh` / `ntp-boot-sync.sh` / `usb-automount.sh` / `audio-friendly-names.sh`），
+> 实际启用哪几条由 `ENABLE_EXTENSIONS` 决定（**未启用的扩展文件是惰性的**：框架只 source 进命名空间，
+> hook 不会被 call，也不进镜像 —— 与另外四条入口「整棵 `common/extensions/` 拷进树」同一套语义），
+> 且没有 overlay/customize-image.sh。
 > ② 因为不建用户也不设口令，**首启是官方 armbian 设置向导**（root 空口令进向导建用户），与官方镜像一致；
 > 要口令/自动登录请走标准版。Release tag 带 `-official-` 段，避免与同板同日的标准版互相覆盖。
 
@@ -326,6 +338,45 @@ RK_CN_RIME_MIRROR=          # 可选：rime-ice 优先镜像前缀
 > **X11 定制版**（`build-x11.yml`）不设该变量 → 默认 `x11`，GNOME 被压成 X11（输入法走 ibus，X11 下同样可用），XFCE 走 fcitx5。
 > 该文件通道与口令通道同理：`compile.sh` 的 sudo 白名单会丢弃普通 env，纯 env 传这个开关在 CI 里不可靠。
 
+## 板上运维（非桌面镜像）：USB 自动挂载 与 音频出口切换
+
+> 只有 **server / minimal** 镜像带这两套；桌面镜像不加 —— 存储归桌面卷管理器（thunar-volman / GNOME Files），
+> 音频出口归 PipeWire/WirePlumber，用 `hw:` 直连反而会绕开它。
+
+### U 盘 / 移动硬盘自动挂载（`usb-automount`）
+
+| 事项 | 行为 |
+|---|---|
+| 挂载点 | `/mnt/usb[-卷标]`。卷标只保留 `字母数字 _ -`，其余丢弃；无卷标就是 `/mnt/usb`；两个分区撞同一挂载点时后者依次改 `-2`、`-3`…（上限 10，避免互相遮蔽） |
+| 触发 | `/etc/udev/rules.d/99-usb-automount.rules` 监听 `SUBSYSTEM=="block"` 且 `ENV{ID_BUS}=="usb"` 的 add / remove —— **按总线判，不看设备名**（ARM 板内置 SATA 也叫 `sda`） |
+| 装机时就插着 | 由 `usb-automount-boot.service`（oneshot，`TimeoutStartSec=6min`）开机补挂一遍，这类盘不会触发 udev `add` |
+| 拔掉 | 先对这一块设备 `sync`（`timeout 5` 兜底，硬拔时 IO 会卡住，不能拖住 udev 回调）→ `umount -l` → 删挂载点。少了 sync，正在写的时候拔出会把页缓存留在内存里、日志却显示「已卸载」 |
+| 残留回收 | 挂载助手每次进（add / remove 都算）先 `sweep_stale`：把 TARGET 在 `/mnt/usb*` 下但设备节点已消失的死挂载摘掉、空目录删掉，**只匹配 `/mnt/usb*` 前缀，绝不碰系统挂载**。硬拔时 remove 事件可能根本没派发，留下的记录会让下次插盘被「撞名让路」推到 `/mnt/usb-2`，看着像挂错了盘 |
+| 权限 | 属主/属组取 `/home` 下第一个真实用户的 uid/gid（推导失败兜底 1000:1000），`umask=022`；vfat 带 `iocharset=utf8`；ntfs 走 `ntfs-3g` 并附 `remove_hiberfile,big_writes` |
+| 不自动挂 | 系统根分区所在的**整块盘**（含 `fstab` 用 `UUID=` 时 `findmnt` 回给 `/dev/disk/by-uuid/…` 的情况，先 `readlink -f` 再比盘名）、`swap` / `crypto_LUKS` / `LVM2_member` / `isw_raid_member` 与未知文件系统 |
+| 看日志 | `tail /var/log/usb-automount.log`（每次事件一行：`ADD` / `REMOVE` / `CLEAN` 补卸载 / `SKIP` / `FAIL` / `BOOT-TIMEOUT`） |
+| 手动补挂 | `sudo usb-automount sdb1`（传**设备名**，不带 `/dev/`）；卸载 `sudo usb-automount --remove sdb1` |
+| 可调项 | `/etc/default/usb-automount`：`USB_MOUNT_BASE=/mnt/usb`、`USB_MOUNT_WAIT=10`（等 blkid 认出文件系统的秒数）、注释掉的 `USB_MOUNT_UID` / `USB_MOUNT_GID`；开机补挂另有 `USB_MOUNT_BOOT_ROUNDS`（默认 60 轮）与 `USB_MOUNT_BOOT_INTERVAL`（默认 5 秒） |
+| 附带装包 | `ntfs-3g`、`exfatprogs`、`usbutils`，**逐包 best-effort**：整批失败会 `apt-get update` 后逐包重试，最终没装上的只 warn 记录，不终止构建（切发行版时包名差异不该把整张镜像卡死） |
+
+### 命令行切音频出口（`audio-switch`）
+
+```bash
+audio-switch list          # 列出候选声卡（卡名 + 是否有播放 PCM + 探测到的用途）
+sudo audio-switch 3.5      # 3.5mm 耳机（codec 卡：rt5616/es8388/ht5010/…）
+sudo audio-switch hdmi     # HDMI-0；另有 hdmi1 / it6621 / dp / spdif
+audio-switch status        # 当前默认出口（读 /etc/asound.conf 里的 hw:卡名）
+sudo audio-switch test     # 播 3 秒 1kHz 测试音（需要 mpv 或 speaker-test）
+```
+
+原理是把 `/etc/asound.conf` 写成 `pcm.!default type plug` + `slave.pcm "hw:<卡id>"`，卡 id 取
+`/sys/class/sound/cardN/id`（**不解析 `/proc/asound/cards`**，那里的方括号经 15 字符截断会带出 `]:`），
+卡的用途按 `udevadm` 的 `ID_PATH` 关键字现场探测。因此它只影响 **ALSA 直连**的程序（`mpv --ao=alsa`、
+`aplay`、`speaker-test`…），不动 PulseAudio/PipeWire 会话；无桌面档顺带 best-effort 补装 `alsa-utils`。
+
+> ⚠️ `3.5` 目标**故意不含 `ms4344`**：am60-sa12 的 ms4344 那路在 DTS 里是 `rockchip,dummy-codec` 占位，
+> 声卡注册、PCM 也在，但不会真出声 —— 放进候选会让人切过去一片安静还以为切成功了。`list` 里仍显示其真实状态。
+
 ## 本地编译
 
 ```bash
@@ -351,8 +402,8 @@ sudo ./compile.sh \
   ⚠️ 合法值只有 `minimal|mid|full`，**没有 `base`** —— 矩阵 workflow 历史上写 `base`，三个桌面向板卡全部注定失败/弹框，现已统一为 `minimal`（6h 预算下省装包时间）。
 - 桌面可用性受**架构**限制：`gnome` / `kde-plasma` / `kde-neon` / `deepin` 只支持 `arm64`/`amd64`；**armhf 板（如 RK3288 的 aio-3288c）只能选 `xfce` / `cinnamon` / `mate` / `i3-wm` / `enlightenment`**。
 - 新板卡 = `boards/<name>/` 建目录（至少 `config/boards/<name>.{csc,conf}` + `build.env`，需要补丁/overlay 再加 `patch/` `userpatches/`；`sync-board-to-build.sh` 对缺失子目录静默跳过），并在**五个** workflow 里登记：`build-image` / `build-x11` / `build-wayland` / `build-official` 的 `board` choice options + `build-all.yml` 的 `ALL_LIST` 白名单（漏后者会被 `::error::未知板卡` 拒进 matrix）。`build.env` 里的 `BOARD=` 必须等于板卡目录名与描述文件名。
-- **扩展有两条启用路径，想让某扩展在「所有入口」生效必须写进 `build.env`**：① `build.env` 的 `ENABLE_EXTENSIONS`（板级，四个 workflow 都认）；② 各 workflow 自己的 `add_ext`（以 build.env 为基底去重叠加）。2026-11-29 起四个入口都有 `add_ext`：**三条单板/定制入口**（`build-image.yml` / `build-wayland.yml` / `build-x11.yml`）统一追加 `cn-timezone` + `ntp-boot-sync`，两个定制版另有 `rkmpp-mpv` / `chromium-rkmpp` / `desktop-dm` / `bluetooth-autoconnect` / `dtb-no-mac` / `audio-friendly-names`，标准版按凭据非空追加 `default-user`；**矩阵版**（`build-all.yml`）追加 `desktop-dm`（桌面向）与 `cn-timezone` / `ntp-boot-sync`（所有向）。矩阵版没有用户输入，故**不会**追加 `default-user`。**官方档**（`build-official.yml`）是例外：它不读 build.env、也不 `add_ext`，`ENABLE_EXTENSIONS` 直接给死成 `cn-timezone,ntp-boot-sync`，且同步脚本只投这两个扩展文件进树。反过来，已 `add_ext` 的扩展在 build.env 里重复列名也无害（去重）。
-  rk35xx 新板建议默认列 `audio-friendly-names`：扩展按 `BUILD_DESKTOP` 自动分流（桌面装 boot oneshot，开机按 `ID_PATH` 现场生成 udev + WirePlumber 命名规则；无头只装 `audio-switch` 切 ALSA 默认出口），**一次列名同时覆盖桌面与 server 两种版本**。非 rk35xx 家族（如 RK3288 的 `rockchip`）由扩展自身门控 `LINUXFAMILY =~ ^(rk35xx|rockchip-rk3588)$` 自动跳过，列了也不落地。
+- **扩展有两条启用路径，想让某扩展在「所有入口」生效必须写进 `build.env`**：① `build.env` 的 `ENABLE_EXTENSIONS`（板级，四个 workflow 都认）；② 各 workflow 自己的 `add_ext`（以 build.env 为基底去重叠加）。2026-11-29 起四个入口都有 `add_ext`：**三条单板/定制入口**（`build-image.yml` / `build-wayland.yml` / `build-x11.yml`）统一追加 `cn-timezone` + `ntp-boot-sync`，两个定制版另有 `rkmpp-mpv` / `chromium-rkmpp` / `desktop-dm` / `bluetooth-autoconnect` / `dtb-no-mac` / `audio-friendly-names`，标准版按凭据非空追加 `default-user`；**矩阵版**（`build-all.yml`）追加 `desktop-dm`（桌面向）与 `cn-timezone` / `ntp-boot-sync`（所有向）。矩阵版没有用户输入，故**不会**追加 `default-user`。**标准版与矩阵版对非桌面（`BUILD_DESKTOP != yes`）还各追加 `usb-automount` + `audio-friendly-names`** —— 前者补 server 档缺的卷管理器，后者只为拿 `audio-switch`（板级 build.env 已列名的靠 `add_ext` 去重，真正为的是把 `aio-3288c` 这类非 rk35xx 板也带上）。桌面档两条都不加：音频出口归 PipeWire/WirePlumber，存储归桌面卷管理器。**官方档**（`build-official.yml`）是例外：它不读 build.env、也不 `add_ext`，`ENABLE_EXTENSIONS` 在 args 步骤里直接拼 —— 恒定 `cn-timezone,ntp-boot-sync`，非桌面向再按 `non_desktop_tools`（默认开）追加 `usb-automount,audio-friendly-names`；同步脚本投进树的仍是这 4 个文件（未启用的扩展文件是惰性的）。反过来，已 `add_ext` 的扩展在 build.env 里重复列名也无害（去重）。
+  rk35xx 新板建议默认列 `audio-friendly-names`：扩展按 `BUILD_DESKTOP` 自动分流（桌面装 boot oneshot，开机按 `ID_PATH` 现场生成 udev + WirePlumber 命名规则；无头只装 `audio-switch` 切 ALSA 默认出口），**一次列名同时覆盖桌面与 server 两种版本**。非 rk35xx 家族的门控**只卡桌面向**（`LINUXFAMILY =~ ^(rk35xx|rockchip-rk3588)$`，友好命名表是按这些板 DTS 的 sound 节点名整理的）；无桌面向 2026-11-29 起放开到任意家族 —— `audio-switch` 运行期读 `/sys/class/sound/cardN/id` + `udevadm` 探测，与板子无关。**门控是硬闸门**：写进 `ENABLE_EXTENSIONS` 的扩展若 `extension_prepare_config__*` 返回非 0，上游 `lib-extensions.sh` 是 `exit_with_error` 直接终止构建、不是跳过，所以往 workflow 里 `add_ext` 之前必须先确认对应档位能过闸门。
 - **不要在 `.csc` / family 配置里写 `ENABLE_EXTENSIONS=` 裸赋值**（本仓库唯一这么写过的 `neardi-lz120.csc` 已删除该行）：cmdline 的 `KEY=VALUE` 只在 `early` 阶段应用，板级文件在其后的 `config_source_board_file` 阶段被 source，裸赋值会把整串顶掉；而 `initialize_extension_manager` 只在 `do_main_configuration` 首次调用时读一次 `ENABLE_EXTENSIONS`，之后 `enable_extension()` 撞上「已初始化」直接 `exit 2`，被顶掉的项目毫无补救机会。板级兜底一律写进 `build.env`（四个 workflow 都读、都透传；`build-official.yml` 是官方档，**根本不读 build.env**）。`sync-board-to-build.sh` 已加守卫：板级 `config/boards/*.{csc,conf}` 里出现这些键（`ENABLE_EXTENSIONS` + 命令行会传的 12 个键）的行首裸赋值就拒绝同步并 `exit 1`，五条 CI 入口与本机同步都经过它。2026-11-22 的 lz120 X11/Wayland 两次构建就因此只剩 `.csc` 里的 3 项，桌面 workflow 追加的 8 项（`desktop-dm`、`default-user`、`rkmpp-mpv`、`chromium-rkmpp`、`rk35xx-chinese-desktop` 等）全丢 → 镜像没有 `display-manager.service`，首启向导走完重启就停在文字界面。
 - **直接沿用上游板卡**（不为 DTS/U-Boot 造本地分叉）时：正文**逐字节照抄**上游，加 15 行 provenance 头（来源 commit + 原路径 + 「导入即分叉」告警 + 可复制的 `diff -u <(curl …)` 上游比对命令 + 本地改动清单），板级定制只**追加**在文件末尾的 `post_family_tweaks__*` 里并逐条登记进清单。从此以后上游对同板的改动不会自动生效，靠那个 diff 命令手动回合。
 - 补丁一律放 `userpatches/kernel/<family-branch>/`（新式）或该板 `patch/kernel/archive/<dir>/`（旧式 in-tree，仅 AIO 使用）。
