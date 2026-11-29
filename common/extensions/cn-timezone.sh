@@ -57,16 +57,27 @@ function post_armbian_repo_customize_image__cn_timezone() {
 		return 0
 	fi
 
-	printf '%s\n' "${tz}" >"${SDCARD}/etc/timezone"
-	ln -sfn "/usr/share/zoneinfo/${tz}" "${SDCARD}/etc/localtime"
+	# 上游部分位置把 SDCARD 带尾斜杠传进来（日志里会出现 ${SDCARD}//usr/bin/…），
+	# 统一去尾斜杠再拼，免得同一批路径两种写法混用。
+	local root="${SDCARD%/}"
+	printf '%s\n' "${tz}" >"${root}/etc/timezone"
+	ln -sfn "/usr/share/zoneinfo/${tz}" "${root}/etc/localtime"
 
-	# 落地终验：两个文件都按预期就位才算成功
-	if [[ "$(cat "${SDCARD}/etc/timezone")" == "${tz}" ]] &&
-		[[ "$(readlink -f "${SDCARD}/etc/localtime")" == "${SDCARD}/usr/share/zoneinfo/${tz}" ]]; then
+	# 落地终验：/etc/timezone 内容与 /etc/localtime 的软链目标都对才算成功。
+	# ⚠️ 这里绝不能用 `readlink -f`：软链目标是【镜像内】的绝对路径
+	# /usr/share/zoneinfo/<TZ>，-f 会顺着它跳到【宿主机】的同名文件（runner 也装了
+	# tzdata），返回的永远不是 ${SDCARD} 前缀下的路径 → 校验恒假 → 本 hook 返回非 0
+	# 直接打死整条构建（run 46223674212 跑到 67 分钟时就是这样折的，报「时区落地校验失败」）。
+	# 比原样 readlink 出来的链接目标即可，它就是我们上一行自己写进去的字符串。
+	local got_tz got_link
+	got_tz=$(tr -d '[:space:]' <"${root}/etc/timezone" 2>/dev/null || true)
+	got_link=$(readlink "${root}/etc/localtime" 2>/dev/null || true)
+	if [[ "${got_tz}" == "${tz}" && "${got_link}" == "/usr/share/zoneinfo/${tz}" ]]; then
 		display_alert "Extension: ${EXTENSION}" "时区已设为 ${tz}" "info"
 		return 0
 	fi
 
-	display_alert "Extension: ${EXTENSION}" "时区落地校验失败（${tz}）" "err"
+	display_alert "Extension: ${EXTENSION}" \
+		"时区落地校验失败（期望 ${tz}，实际 /etc/timezone='${got_tz}' localtime 链接='${got_link}'）" "err"
 	return 1
 }
