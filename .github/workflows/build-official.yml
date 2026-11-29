@@ -10,7 +10,13 @@ name: Build Armbian Official (最小定制)
 #                             据此把 Debian 指向清华 mirrors.tuna.tsinghua.edu.cn/debian、
 #                             Ubuntu 非 amd64 指向 …/ubuntu-ports）
 #  其余一律按官方默认：
-#    · 不传 BRANCH / RELEASE（除非用户显式选）→ 用板卡 KERNEL_TARGET / DEFAULT_RELEASE 自己定
+#    · BRANCH / RELEASE：选 default 时在本仓解析成具体值再传 —— BRANCH 取板卡 KERNEL_TARGET
+#      首项（= 上游交互菜单的第一项），RELEASE 取 trixie（= 当前 Debian stable）。
+#      ⚠️ 不能「不传，交给 armbian 自己定」：上游 interactive.sh:287 / :348 只在变量非空时才
+#      return 0，为空就落到 dialog_if_terminal_set_vars；而 menu.sh:21-30 开头即
+#      「stdin/stdout/stderr 不是 tty」或「CI=true」→ exit_with_error。Actions 里 stdout 是管道
+#      且 CI=true，两条都命中 → 直接 Exiting with error 43（run 46222490965 即栽在此）。
+#      另外上游全仓不存在 DEFAULT_RELEASE 这个键，RELEASE 没有回落可依赖。
 #    · 不建默认用户、不设口令、不配自动登录 → 首启跑【官方 armbian 设置向导】
 #    · 不注入 overlay / customize-image.sh / 板级扩展 / 中文桌面 / 播放器硬解栈 / DTB 过滤
 #    · 不读 boards/<b>/build.env（那里是本仓的定制默认值）
@@ -103,7 +109,7 @@ on:
           - full
 
       kernel_branch:
-        description: "内核分支 (default=不传, 由板卡 KERNEL_TARGET 自己定 = 官方行为)"
+        description: "内核分支 (default=板卡 KERNEL_TARGET 首项，即上游交互菜单第一项；CI 无 TTY，必须先解析成具体值)"
         type: choice
         required: false
         default: default
@@ -115,7 +121,7 @@ on:
           - legacy
 
       release:
-        description: "发行版 (default=不传, 由 armbian 按板卡 DEFAULT_RELEASE 定 = 官方行为)"
+        description: "发行版 (default=trixie 即当前 Debian stable；上游没有默认回落，留空会弹交互菜单而在 CI 里报错)"
         type: choice
         required: false
         default: default
@@ -124,9 +130,9 @@ on:
           - noble
           - bookworm
           - trixie
-          - jammy
           - resolute
           - forky
+          - jammy
 
       compress:
         description: "镜像压缩格式"
@@ -373,7 +379,17 @@ jobs:
           IN_COMPRESS: ${{ inputs.compress }}
         run: |
           set -euo pipefail
+
+          # ---- 0. 真实 board id：目录名只是本仓别名，armbian 的 BOARD 必须等于板卡定义的文件名 ----
+          # 例：boards/h96s/config/boards/h96-m9.csc → BOARD=h96-m9。传 h96s 时 armbian 在
+          # config/boards/ 下找不到 h96s.{csc,conf}，直接报板卡不存在。官方档不读 build.env
+          # （那里面是本仓的定制默认值），所以从 boards/<目录>/config/boards/ 的文件名反推。
           BOARD="${IN_BOARD}"
+          DEF_FILE=$(ls "boards/${IN_BOARD}/config/boards/" 2>/dev/null | grep -E '\.(csc|conf)$' | head -1 || true)
+          if [ -n "${DEF_FILE}" ]; then
+            BOARD="${DEF_FILE%.*}"
+            [ "${BOARD}" = "${IN_BOARD}" ] || echo "板卡 id: 目录名 ${IN_BOARD} → armbian BOARD=${BOARD}"
+          fi
 
           # ---- 1. 系统类型 (桌面 / 非桌面) ----
           # 官方语义：BUILD_DESKTOP=yes 出桌面；两者都 no 是 server（带标准工具集）；
@@ -386,19 +402,23 @@ jobs:
 
           ARGS="BOARD=${BOARD} BUILD_DESKTOP=${BUILD_DESKTOP} BUILD_MINIMAL=${BUILD_MINIMAL}"
 
-          # ---- 2. 桌面向：DE 与 tier 必须显式传 ----
+          # ---- 2. 家族 / 架构 ----
+          # 桌面向的 DE 守卫和下面的发行版架构自检都要用，故从原来的桌面分支里提出来。
+          # 板卡定义在官方里是 .conf，在本仓导入的副本里多为 .csc（两块同名不同后缀）→ 两个路径都试。
+          # ⚠️ 必须 || true：sed 遇到不存在的文件返回 1，而本步骤开了 pipefail，
+          #    裸赋值会让整条管道失败 → set -e 直接中止（同类坑见 rk35xx-chinese-desktop.sh:255 注释）。
+          FAMILY=$(sed -n 's/^BOARDFAMILY=//p' \
+            "armbian-build/config/boards/${BOARD}.csc" \
+            "armbian-build/config/boards/${BOARD}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
+          ARCH=$(sed -n 's/^ARCH=//p' "armbian-build/config/sources/families/${FAMILY}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
+          ARCH="${ARCH:-arm64}"
+          echo "板卡: ${BOARD} / 家族 ${FAMILY:-未解析} / 架构 ${ARCH}"
+
+          # ---- 3. 桌面向：DE 与 tier 必须显式传 ----
           # 上游 lib/functions/configuration/config-desktop.sh 里 DE 选择与 tier 选择
           # 各自是「值为空才弹 dialog_menu」，CI 无 TTY → 弹不出来直接挂。
           # tier 的空值兜底是 mid（config-desktop.sh:160），故下拉默认就给 mid，等价官方行为。
           if [ "${BUILD_DESKTOP}" = "yes" ]; then
-            # 板卡定义在官方里是 .conf，在本仓导入的副本里多为 .csc（两块同名不同后缀）→ 两个路径都试。
-            # ⚠️ 必须 || true：sed 遇到不存在的文件返回 1，而本步骤开了 pipefail，
-            #    裸赋值会让整条管道失败 → set -e 直接中止（同类坑见 rk35xx-chinese-desktop.sh:255 注释）。
-            FAMILY=$(sed -n 's/^BOARDFAMILY=//p' \
-              "armbian-build/config/boards/${BOARD}.csc" \
-              "armbian-build/config/boards/${BOARD}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
-            ARCH=$(sed -n 's/^ARCH=//p' "armbian-build/config/sources/families/${FAMILY}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
-            ARCH="${ARCH:-arm64}"
             case "${ARCH}:${IN_DE}" in
               armhf:gnome|armhf:kde-plasma|armhf:budgie)
                 echo "::error::${IN_DE} 不支持 ${ARCH} (板卡 ${BOARD} / 家族 ${FAMILY}); 请改选 xfce / cinnamon / mate / lxqt / i3-wm"
@@ -408,15 +428,57 @@ jobs:
             echo "桌面: ${IN_DE} / 档位 ${IN_TIER} / 架构 ${ARCH}"
           fi
 
-          # ---- 3. 分支 / 发行版：选 default 就【不传】，交给 armbian 官方默认 ----
-          # BRANCH 不传 → 取板卡 KERNEL_TARGET 的第一项；RELEASE 不传 → 取 DEFAULT_RELEASE。
-          # 这是「按官方默认」的关键：本仓 build.env 里那些 BRANCH/RELEASE 偏好一律不参与。
-          [ "${IN_KB}" != "default" ] && ARGS="${ARGS} BRANCH=${IN_KB}"
-          [ "${IN_REL}" != "default" ] && ARGS="${ARGS} RELEASE=${IN_REL}"
-          RELShown="${IN_REL}"; [ "${RELShown}" = "default" ] && RELShown="板卡默认"
-          KBShown="${IN_KB}";    [ "${KBShown}" = "default" ] && KBShown="板卡默认(KERNEL_TARGET 首项)"
+          # ---- 4. 分支 / 发行版：选 default 也要解析成具体值再传，绝不能留空 ----
+          # 留空等于让 armbian 弹交互菜单，而 CI 里 dialog 是硬错误（论证见文件头
+          # 「其余一律按官方默认」段：interactive.sh:287/348 + menu.sh:21-30 → exit 43）。
+          # 本仓另外四条入口都从 build.env 取到 BRANCH/RELEASE，只有官方档要在这里自己定。
+          if [ "${IN_KB}" = "default" ]; then
+            # KERNEL_TARGET 首项 = 上游交互菜单的第一项：interactive.sh:292 按
+            # ${KERNEL_TARGET//,/ } 顺序入列，不重排、也没有 --default-item。
+            KTARGET=$(sed -n 's/^KERNEL_TARGET=//p' \
+              "armbian-build/config/boards/${BOARD}.csc" \
+              "armbian-build/config/boards/${BOARD}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
+            BRANCH="${KTARGET%%,*}"
+            if [ -z "${BRANCH}" ]; then
+              echo "::error::解析不到板卡 ${BOARD} 的 KERNEL_TARGET（config/boards/${BOARD}.{csc,conf} 里没有这一行）；请在下拉里显式指定内核分支"
+              exit 1
+            fi
+            KBShown="default → ${BRANCH}（KERNEL_TARGET=\"${KTARGET}\" 首项）"
+            # 本仓的板级 DTS / 内核补丁都是照 vendor 内核写的，而 cm3588-nas、rock-5-itx、
+            # aio-3288c 的 KERNEL_TARGET 首项是 current —— 解析出的「板卡默认」可能刷不进屏。
+            if [ "${BRANCH}" != "vendor" ]; then
+              echo "::notice::板卡默认分支解析为 ${BRANCH}，但本仓板级 DTS/补丁按 vendor 内核编写；若刷写后黑屏，请把内核分支显式选成 vendor"
+            fi
+          else
+            BRANCH="${IN_KB}"; KBShown="${IN_KB}"
+          fi
 
-          # ---- 4. 扩展：中国化两件套（+ 非桌面可选两件套） ----
+          if [ "${IN_REL}" = "default" ]; then
+            RELEASE="trixie"   # 当前 Debian stable，与本仓 cm3588-nas / neardi-lz200 / rock-5-itx 的常用口径一致
+            RELShown="default → ${RELEASE}"
+          else
+            RELEASE="${IN_REL}"; RELShown="${IN_REL}"
+          fi
+          # 传之前拿构建树里的发行版元数据自检一遍，免得无效组合跑到 rootfs 阶段才炸。
+          DIST_DIR="armbian-build/config/distributions/${RELEASE}"
+          if [ ! -f "${DIST_DIR}/support" ]; then
+            echo "::error::构建树里没有发行版 ${RELEASE}（缺 ${DIST_DIR}/support）；请改用下拉里的其它发行版"
+            exit 1
+          fi
+          SUP=$(cat "${DIST_DIR}/support" 2>/dev/null || true)
+          DARCH=$(tr -d ' ' < "${DIST_DIR}/architectures" 2>/dev/null || true)
+          if [ -n "${DARCH}" ]; then
+            case " ${DARCH//,/ } " in
+              *" ${ARCH} "*) ;;
+              *) echo "::error::${RELEASE} 不支持架构 ${ARCH}（本板 ${BOARD}；该发行版可选 ${DARCH}）"; exit 1 ;;
+            esac
+          fi
+          # EOS 的发行版上游连交互菜单都不列（menu.sh:106 直接 skip），选了只能提醒不拦死。
+          [ "${SUP}" = "eos" ] && echo "::warning::${RELEASE} 官方已 EOS（下载站不再出这个版本），产物无法与官方基线对拍"
+          echo "内核分支: ${BRANCH} / 发行版: ${RELEASE}（上游支持级 ${SUP:-?}）"
+          ARGS="${ARGS} BRANCH=${BRANCH} RELEASE=${RELEASE}"
+
+          # ---- 5. 扩展：中国化两件套（+ 非桌面可选两件套） ----
           # 官方档【不读 build.env】，所以这里给的是全量而非叠加，不含任何板级/播放器/中文桌面扩展。
           #   usb-automount        —— server/minimal 没有桌面卷管理器，U 盘插上原本不会挂载
           #   audio-friendly-names —— 无桌面分支只装 /usr/local/bin/audio-switch（切 ALSA 出口）
@@ -429,7 +491,7 @@ jobs:
           ARGS="${ARGS} ENABLE_EXTENSIONS=${OFFICIAL_EXT}"
           echo "extensions=${OFFICIAL_EXT}" >> "$GITHUB_OUTPUT"
 
-          # ---- 5. 压缩格式 ----
+          # ---- 6. 压缩格式 ----
           case "${IN_COMPRESS}" in
             7z)   COMPRESS="sha,img,7z" ;;
             none) COMPRESS="sha,img"    ;;
