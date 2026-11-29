@@ -406,9 +406,15 @@ jobs:
               echo "::error::edition=desktop 但 desktop_environment 为空(板卡 build.env 也没配)"
               exit 1
             fi
-            # 从板卡 csc 取 BOARDFAMILY, 再从家族配置取 ARCH (rk3288=rk35xx 家族等)
-            FAMILY=$(sed -n 's/^BOARDFAMILY=//p' "armbian-build/config/boards/${BOARD}.csc" | tr -d '"' | head -1)
-            ARCH=$(sed -n 's/^ARCH=//p' "armbian-build/config/sources/families/${FAMILY}.conf" 2>/dev/null | tr -d '"' | head -1)
+            # 从板卡定义取 BOARDFAMILY, 再从家族配置取 ARCH (rk3288=rk35xx 家族等)。
+            # ⚠️ 两个后缀都要试 + || true：本仓 rock-5-itx 用的是官方 .conf 而非 .csc，
+            #   sed 读不存在的文件返回 1，本步骤开了 pipefail → 裸赋值即中止整个 args 步骤，
+            #   表现为 rock-5-itx 选 desktop 时构建在组装参数阶段就红掉（同类坑见
+            #   rk35xx-chinese-desktop.sh:255 注释）。
+            FAMILY=$(sed -n 's/^BOARDFAMILY=//p' \
+              "armbian-build/config/boards/${BOARD}.csc" \
+              "armbian-build/config/boards/${BOARD}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
+            ARCH=$(sed -n 's/^ARCH=//p' "armbian-build/config/sources/families/${FAMILY}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
             ARCH="${ARCH:-arm64}"
             case "${ARCH}:${DE}" in
               armhf:gnome|armhf:kde-plasma|armhf:budgie)

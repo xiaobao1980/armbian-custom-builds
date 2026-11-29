@@ -3,13 +3,30 @@
 # 把指定板卡的自定义文件（config/ patch/ userpatches/）同步进一份
 # armbian/build 工作树。只拷贝该板卡目录下的内容 —— 各板卡互不干扰。
 #
-# 用法: sync-board-to-build.sh <board> <armbian-build-dir>
-# 示例: sync-board-to-build.sh h96s ./armbian-build
+# 用法: sync-board-to-build.sh <board> <armbian-build-dir> [profile]
+#   profile=full     （默认）本仓全量定制：config + patch + userpatches 整棵 + 公共扩展全部
+#   profile=official 官方档：只同步【板级硬件定义】(config/ + patch/ + userpatches/kernel/
+#                    + userpatches/u-boot/) 与白名单里的两个公共扩展；
+#                    overlay / customize-image.sh / 板级扩展 / build.env 一律不进树。
+#                    给 build-official.yml 用 —— 那里的目标是「除时区/校时/中国源之外
+#                    与官方 armbian 无差异」，而板级 DTS/内核补丁是这块板能否启动的前提，
+#                    属于硬件定义而非软件定制，故保留。
+# 示例: sync-board-to-build.sh h96s ./armbian-build official
 #
 set -euo pipefail
 
-BOARD="${1:?用法: sync-board-to-build.sh <board> <armbian-build-dir>}"
-BUILD="${2:?用法: sync-board-to-build.sh <board> <armbian-build-dir>}"
+BOARD="${1:?用法: sync-board-to-build.sh <board> <armbian-build-dir> [full|official]}"
+BUILD="${2:?用法: sync-board-to-build.sh <board> <armbian-build-dir> [full|official]}"
+PROFILE="${3:-full}"
+
+case "${PROFILE}" in
+    full | official) ;;
+    *) echo "ERROR: profile='${PROFILE}' 只接受 full | official" >&2; exit 1 ;;
+esac
+
+# official 档白名单
+OFFICIAL_HW_DIRS=(config patch userpatches/kernel userpatches/u-boot)
+OFFICIAL_EXTENSIONS=(cn-timezone.sh ntp-boot-sync.sh)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="${REPO_ROOT}/boards/${BOARD}"
@@ -77,7 +94,40 @@ sync_subdir() {
 
 guard_board_config   # 先校验再拷贝，避免留下半同步的构建树
 
-echo "==> 同步板卡 '${BOARD}' -> ${BUILD}"
+echo "==> 同步板卡 '${BOARD}' -> ${BUILD} (profile=${PROFILE})"
+
+if [[ "${PROFILE}" == "official" ]]; then
+    # 板级硬件定义：config/（板卡是否存在、KERNEL_TARGET、BOOT_FDT_FILE、u-boot defconfig）
+    # + patch/ 与 userpatches/{kernel,u-boot}/（本仓自制 DTS —— 不带上这些，多数板连 DTB 都没有）
+    for sub in "${OFFICIAL_HW_DIRS[@]}"; do
+        sync_subdir "${sub}"
+    done
+    # 明确报出【被跳过】的软件定制，让日志自证「这版官方档没混进定制」：
+    # userpatches/ 下除 kernel/ u-boot/ 之外的一切（overlay、customize-image.sh、板级扩展、
+    # h96-m9-configure、lz120-bt-attach、neardi-lz200 无线固件、rtk-hciattach-src…）都不进树。
+    local_skipped=no
+    for entry in "${SRC}"/userpatches/*; do
+        [[ -e "${entry}" ]] || continue          # 目录不存在时 glob 原样保留，故先判存在
+        base="$(basename "${entry}")"
+        case "${base}" in kernel | u-boot) continue ;; esac
+        echo "  skip  userpatches/${base} (official 档不注入软件定制/板级物料)"
+        local_skipped=yes
+    done
+    [[ "${local_skipped}" == "yes" ]] || echo "  (本板没有需要跳过的软件定制)"
+    [[ -f "${SRC}/build.env" ]] && echo "  skip  build.env (official 档不读板级 BRANCH/RELEASE/扩展默认值)"
+
+    mkdir -p "${BUILD}/userpatches/extensions"
+    for name in "${OFFICIAL_EXTENSIONS[@]}"; do
+        src="${REPO_ROOT}/common/extensions/${name}"
+        [[ -f "${src}" ]] || { echo "ERROR: 缺少公共扩展 ${src}" >&2; exit 1; }
+        cp -a "${src}" "${BUILD}/userpatches/extensions/${name}"
+        echo "  synced extensions/${name}"
+    done
+    purge_macos_metadata "${BUILD}/userpatches/extensions"
+    echo "==> 完成（official 档：扩展树里只有 ${OFFICIAL_EXTENSIONS[*]}）"
+    exit 0
+fi
+
 sync_subdir config
 sync_subdir patch
 sync_subdir userpatches

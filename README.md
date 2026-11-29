@@ -59,16 +59,19 @@ docs/
 
 scripts/
 ├── sync-board-to-build.sh          # 只把选中板卡的 config/patch/userpatches + common/extensions 投放进 build 树
+│                          #   第 3 个参数 profile：full（默认，全量定制）| official（官方档：
+│                          #   只投 config/ + patch/ + userpatches/{kernel,u-boot}/ + 两个白名单扩展）
 └── fetch-prebuilt-rkmpp.sh         # 按【最终 RELEASE】选 rkmpp-stack 预编译 tag 拉到 build 树（四个 workflow 共用）
 ```
 
 ## 在线编译（GitHub Actions）
 
-Actions 页面四个入口：
+Actions 页面五个入口：
 
 1. **Build Armbian Image (单板)** — 下拉式参数（参照 ophub/amlogic-s9xxx-armbian 的交互），跑完在 Artifacts 下载 `*.img.xz`（保留 90 天）。
 2. **Build All Boards (矩阵)** — 全部已登记板卡并行矩阵构建（名单是 `build-all.yml` 里的 `ALL_LIST`，与 `boards/` 目录一一对应），可用 `boards` 输入筛选（如 `h96s,am60-sa12`）。该输入是自由文本，因此 matrix job 会拆逗号、去空格后**比对板卡白名单**：出现未知板卡名直接失败，不会带着它去拼 `boards/<x>/build.env` 路径。
 3. **Build Armbian Image (X11 定制版)** / 4. **(Wayland 定制版)** — 固定策略的开箱即用路线，详见下一节「定制版工作流」。
+5. **Build Armbian Official (最小定制)** — 官方档：只加中国时区 + 开机校时 + 中国源，其余按官方默认，见「定制版工作流」表末行。
 
 单板手动触发的参数一览（全部为下拉，选 `default` 即回落该板 `build.env`）：
 
@@ -112,6 +115,15 @@ Actions 页面四个入口：
 | Build All Boards (矩阵) | `build-all.yml` | 各板 `build.env`；桌面向一律 `DESKTOP_TIER=minimal`（6h 预算下省装包时间）并自动追加 `desktop-dm`；无头向同样追加 `cn-timezone` + `ntp-boot-sync` | 批量出图 |
 | **Build Armbian Image (X11 定制版)** | `build-x11.yml` | 桌面强制 X11（xfce/cinnamon/mate/lxqt/i3-wm）+ `rkmpp-mpv`（mpv/ffmpeg-rockchip 零拷贝，默认会话模式）+ `chromium-rkmpp` + gdm3 `WaylandEnable=false` | neardi-lz200 / trixie 这类已验证的 X11 硬解板 |
 | **Build Armbian Image (Wayland 定制版)** | `build-wayland.yml` | 桌面强制 Wayland（gnome/kde-plasma/budgie）+ `chromium-rkmpp`（rockchip-multimedia PPA + pin1002，出厂即 +rkmpp 版）+ gdm3 `WaylandEnable=true`；**同时启用 `rkmpp-mpv`**，但经 `.rkmpp-mpv.env` 声明 `RKMPP_MPV_SESSION=wayland`，扩展据此不写 `WaylandEnable=false` | h96s / noble 这类 Wayland 板 |
+| **Build Armbian Official (最小定制)** | `build-official.yml` | 只做三件事：中国时区 + 每次开机强制 NTP 校时 + `DOWNLOAD_MIRROR=china`。选**系统类型（桌面 / 非桌面）**，其余全按官方默认：不传 BRANCH/RELEASE（交给板卡 `KERNEL_TARGET` / `DEFAULT_RELEASE`）、不建用户、不设口令、不配自动登录、不注入 overlay / `customize-image.sh` / 板级扩展 / 中文桌面 / 播放器硬解栈 / DTB 过滤，也**不读 `build.env`** | 与官方下载站对表、排查「是不是我们的定制惹的」时的对照组 |
+
+> 🏛️ **官方档（`build-official.yml`）的两点说明**：
+> ① 它**仍然同步板级硬件定义**（`config/` + `patch/` + `userpatches/kernel/` + `userpatches/u-boot/`）——
+> 这几样不是软件定制，而是这块板在构建树里存在且能启动的前提：am60-sa12 / h96s / neardi-lz120 / neardi-lz200
+> 的 dtb 就是我们补丁加进去的，不带上刷进去直接黑屏。跳过哪些软件定制，同步脚本会逐条打印，
+> workflow 里还有一步「核对注入范围」硬保证扩展树里只有 `cn-timezone.sh` + `ntp-boot-sync.sh`、且没有 overlay/customize-image.sh。
+> ② 因为不建用户也不设口令，**首启是官方 armbian 设置向导**（root 空口令进向导建用户），与官方镜像一致；
+> 要口令/自动登录请走标准版。Release tag 带 `-official-` 段，避免与同板同日的标准版互相覆盖。
 
 > 🀄 **中文环境默认开启**：两个定制版的 `chinese` 都是 `default: true`，且**对所有发行版生效**
 > （jammy/noble 走 `language-pack-*`，trixie/bookworm 走 `locales-all` + 包自带翻译；逐包安装，
@@ -338,10 +350,10 @@ sudo ./compile.sh \
 - **`BUILD_DESKTOP=yes` 必须同时给 `DESKTOP_ENVIRONMENT` 和 `DESKTOP_TIER`**：新框架会在缺省时弹 `Choose a desktop environment` / `Choose desktop tier` 对话框，CI 无 TTY 直接以 `stdin is not a terminal. can't use dialog` 退 43。档位 `minimal`（仅 DE，~500MB）/ `mid`（+浏览器、文件管理器、媒体，~1GB）/ `full`（+办公、创作、开发，~2.5GB）。
   ⚠️ 合法值只有 `minimal|mid|full`，**没有 `base`** —— 矩阵 workflow 历史上写 `base`，三个桌面向板卡全部注定失败/弹框，现已统一为 `minimal`（6h 预算下省装包时间）。
 - 桌面可用性受**架构**限制：`gnome` / `kde-plasma` / `kde-neon` / `deepin` 只支持 `arm64`/`amd64`；**armhf 板（如 RK3288 的 aio-3288c）只能选 `xfce` / `cinnamon` / `mate` / `i3-wm` / `enlightenment`**。
-- 新板卡 = `boards/<name>/` 建目录（至少 `config/boards/<name>.{csc,conf}` + `build.env`，需要补丁/overlay 再加 `patch/` `userpatches/`；`sync-board-to-build.sh` 对缺失子目录静默跳过），并在**四个** workflow 里登记：`build-image` / `build-x11` / `build-wayland` 的 `board` choice options + `build-all.yml` 的 `ALL_LIST` 白名单（漏后者会被 `::error::未知板卡` 拒进 matrix）。`build.env` 里的 `BOARD=` 必须等于板卡目录名与描述文件名。
-- **扩展有两条启用路径，想让某扩展在「所有入口」生效必须写进 `build.env`**：① `build.env` 的 `ENABLE_EXTENSIONS`（板级，四个 workflow 都认）；② 各 workflow 自己的 `add_ext`（以 build.env 为基底去重叠加）。2026-11-29 起四个入口都有 `add_ext`：**三条单板/定制入口**（`build-image.yml` / `build-wayland.yml` / `build-x11.yml`）统一追加 `cn-timezone` + `ntp-boot-sync`，两个定制版另有 `rkmpp-mpv` / `chromium-rkmpp` / `desktop-dm` / `bluetooth-autoconnect` / `dtb-no-mac` / `audio-friendly-names`，标准版按凭据非空追加 `default-user`；**矩阵版**（`build-all.yml`）追加 `desktop-dm`（桌面向）与 `cn-timezone` / `ntp-boot-sync`（所有向）。矩阵版没有用户输入，故**不会**追加 `default-user`。反过来，已 `add_ext` 的扩展在 build.env 里重复列名也无害（去重）。
+- 新板卡 = `boards/<name>/` 建目录（至少 `config/boards/<name>.{csc,conf}` + `build.env`，需要补丁/overlay 再加 `patch/` `userpatches/`；`sync-board-to-build.sh` 对缺失子目录静默跳过），并在**五个** workflow 里登记：`build-image` / `build-x11` / `build-wayland` / `build-official` 的 `board` choice options + `build-all.yml` 的 `ALL_LIST` 白名单（漏后者会被 `::error::未知板卡` 拒进 matrix）。`build.env` 里的 `BOARD=` 必须等于板卡目录名与描述文件名。
+- **扩展有两条启用路径，想让某扩展在「所有入口」生效必须写进 `build.env`**：① `build.env` 的 `ENABLE_EXTENSIONS`（板级，四个 workflow 都认）；② 各 workflow 自己的 `add_ext`（以 build.env 为基底去重叠加）。2026-11-29 起四个入口都有 `add_ext`：**三条单板/定制入口**（`build-image.yml` / `build-wayland.yml` / `build-x11.yml`）统一追加 `cn-timezone` + `ntp-boot-sync`，两个定制版另有 `rkmpp-mpv` / `chromium-rkmpp` / `desktop-dm` / `bluetooth-autoconnect` / `dtb-no-mac` / `audio-friendly-names`，标准版按凭据非空追加 `default-user`；**矩阵版**（`build-all.yml`）追加 `desktop-dm`（桌面向）与 `cn-timezone` / `ntp-boot-sync`（所有向）。矩阵版没有用户输入，故**不会**追加 `default-user`。**官方档**（`build-official.yml`）是例外：它不读 build.env、也不 `add_ext`，`ENABLE_EXTENSIONS` 直接给死成 `cn-timezone,ntp-boot-sync`，且同步脚本只投这两个扩展文件进树。反过来，已 `add_ext` 的扩展在 build.env 里重复列名也无害（去重）。
   rk35xx 新板建议默认列 `audio-friendly-names`：扩展按 `BUILD_DESKTOP` 自动分流（桌面装 boot oneshot，开机按 `ID_PATH` 现场生成 udev + WirePlumber 命名规则；无头只装 `audio-switch` 切 ALSA 默认出口），**一次列名同时覆盖桌面与 server 两种版本**。非 rk35xx 家族（如 RK3288 的 `rockchip`）由扩展自身门控 `LINUXFAMILY =~ ^(rk35xx|rockchip-rk3588)$` 自动跳过，列了也不落地。
-- **不要在 `.csc` / family 配置里写 `ENABLE_EXTENSIONS=` 裸赋值**（本仓库唯一这么写过的 `neardi-lz120.csc` 已删除该行）：cmdline 的 `KEY=VALUE` 只在 `early` 阶段应用，板级文件在其后的 `config_source_board_file` 阶段被 source，裸赋值会把整串顶掉；而 `initialize_extension_manager` 只在 `do_main_configuration` 首次调用时读一次 `ENABLE_EXTENSIONS`，之后 `enable_extension()` 撞上「已初始化」直接 `exit 2`，被顶掉的项目毫无补救机会。板级兜底一律写进 `build.env`（四个 workflow 都读、都透传）。`sync-board-to-build.sh` 已加守卫：板级 `config/boards/*.{csc,conf}` 里出现这些键（`ENABLE_EXTENSIONS` + 命令行会传的 12 个键）的行首裸赋值就拒绝同步并 `exit 1`，四条 CI 入口与本机同步都经过它。2026-11-22 的 lz120 X11/Wayland 两次构建就因此只剩 `.csc` 里的 3 项，桌面 workflow 追加的 8 项（`desktop-dm`、`default-user`、`rkmpp-mpv`、`chromium-rkmpp`、`rk35xx-chinese-desktop` 等）全丢 → 镜像没有 `display-manager.service`，首启向导走完重启就停在文字界面。
+- **不要在 `.csc` / family 配置里写 `ENABLE_EXTENSIONS=` 裸赋值**（本仓库唯一这么写过的 `neardi-lz120.csc` 已删除该行）：cmdline 的 `KEY=VALUE` 只在 `early` 阶段应用，板级文件在其后的 `config_source_board_file` 阶段被 source，裸赋值会把整串顶掉；而 `initialize_extension_manager` 只在 `do_main_configuration` 首次调用时读一次 `ENABLE_EXTENSIONS`，之后 `enable_extension()` 撞上「已初始化」直接 `exit 2`，被顶掉的项目毫无补救机会。板级兜底一律写进 `build.env`（四个 workflow 都读、都透传；`build-official.yml` 是官方档，**根本不读 build.env**）。`sync-board-to-build.sh` 已加守卫：板级 `config/boards/*.{csc,conf}` 里出现这些键（`ENABLE_EXTENSIONS` + 命令行会传的 12 个键）的行首裸赋值就拒绝同步并 `exit 1`，五条 CI 入口与本机同步都经过它。2026-11-22 的 lz120 X11/Wayland 两次构建就因此只剩 `.csc` 里的 3 项，桌面 workflow 追加的 8 项（`desktop-dm`、`default-user`、`rkmpp-mpv`、`chromium-rkmpp`、`rk35xx-chinese-desktop` 等）全丢 → 镜像没有 `display-manager.service`，首启向导走完重启就停在文字界面。
 - **直接沿用上游板卡**（不为 DTS/U-Boot 造本地分叉）时：正文**逐字节照抄**上游，加 15 行 provenance 头（来源 commit + 原路径 + 「导入即分叉」告警 + 可复制的 `diff -u <(curl …)` 上游比对命令 + 本地改动清单），板级定制只**追加**在文件末尾的 `post_family_tweaks__*` 里并逐条登记进清单。从此以后上游对同板的改动不会自动生效，靠那个 diff 命令手动回合。
 - 补丁一律放 `userpatches/kernel/<family-branch>/`（新式）或该板 `patch/kernel/archive/<dir>/`（旧式 in-tree，仅 AIO 使用）。
 - 板级开机定制写在各自 .csc 的 `post_family_tweaks__*` hook 中（host 上下文、只对本板生效）；**不要**往 `customize-image.sh` 塞板级逻辑 —— 官方对所有板无条件 source 它，会互相污染（除非自行加 `$BOARD` 守卫）。

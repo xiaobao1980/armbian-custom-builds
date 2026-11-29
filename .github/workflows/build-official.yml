@@ -1,0 +1,591 @@
+name: Build Armbian Official (最小定制)
+
+# =============================================================================
+#  这个 workflow 干什么
+# -----------------------------------------------------------------------------
+#  出「最接近官方 armbian」的镜像：只在三件事上动手脚 ——
+#    1) 出厂中国时区        → common/extensions/cn-timezone.sh
+#    2) 每次开机强制 NTP 校时 → common/extensions/ntp-boot-sync.sh
+#    3) 中国 apt 源         → compile.sh 的 DOWNLOAD_MIRROR=china（上游 main-config.sh
+#                             据此把 Debian 指向清华 mirrors.tuna.tsinghua.edu.cn/debian、
+#                             Ubuntu 非 amd64 指向 …/ubuntu-ports）
+#  其余一律按官方默认：
+#    · 不传 BRANCH / RELEASE（除非用户显式选）→ 用板卡 KERNEL_TARGET / DEFAULT_RELEASE 自己定
+#    · 不建默认用户、不设口令、不配自动登录 → 首启跑【官方 armbian 设置向导】
+#    · 不注入 overlay / customize-image.sh / 板级扩展 / 中文桌面 / 播放器硬解栈 / DTB 过滤
+#    · 不读 boards/<b>/build.env（那里是本仓的定制默认值）
+#
+#  与另外四条入口的差别
+#    build-image.yml   标准版：读 build.env、全套板级扩展、有用户表单
+#    build-x11.yml     X11 桌面定制版（rkmpp-mpv + chromium-rkmpp + 中文桌面）
+#    build-wayland.yml Wayland 桌面定制版（同上，会话换成 Wayland）
+#    build-all.yml     矩阵批量版
+#    本文件            官方档：除时区/校时/中国源之外与官方无差异，用来做基线与对照
+#
+#  ⚠️ 仍然同步「板级硬件定义」：config/（板卡 .csc/.conf）、patch/、
+#     userpatches/kernel/（本仓自制 DTS）、userpatches/u-boot/。这几样不是软件定制，
+#     而是这块板在构建树里**存在且能启动**的前提 —— 去掉它们，am60-sa12 / h96s /
+#     neardi-lz120 / neardi-lz200 连自己的 dtb 都编不出来（DTB 是我们补丁加的），
+#     镜像刷进去直接黑屏。同步范围由 scripts/sync-board-to-build.sh 的 official 档控制，
+#     它会把跳过的定制项逐条打印出来，日志自证没混进软件定制。
+#
+#  ⚠️ 首启登录：因为不建用户也不设口令，官方档镜像是「root 空口令 + 首启向导」，
+#     和官方下载站行为一致。要口令/自动登录请走 build-image.yml（标准版已提供六项表单）。
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "板卡"
+        type: choice
+        required: true
+        default: cm3588-nas
+        options:
+          - aio-3288c
+          - h96s
+          - am60-sa12
+          - neardi-lz120
+          - neardi-lz200
+          - cm3588-nas
+          - rock-5-itx
+
+      system_type:
+        description: "系统类型 (桌面=带图形环境 / 非桌面=命令行)"
+        type: choice
+        required: true
+        default: server
+        options:
+          - server
+          - minimal
+          - desktop
+
+      desktop_environment:
+        description: "桌面环境 (仅 system_type=desktop 有效; xfce=官方默认; armhf 板只有 xfce/cinnamon/mate/lxqt/i3-wm 可用)"
+        type: choice
+        required: false
+        default: xfce
+        options:
+          - xfce
+          - gnome
+          - kde-plasma
+          - cinnamon
+          - mate
+          - lxqt
+          - i3-wm
+          - budgie
+
+      desktop_tier:
+        description: "桌面软件档位 (上游 config-desktop.sh 的空值兜底是 mid; CI 无 TTY 必须显式传)"
+        type: choice
+        required: false
+        default: mid
+        options:
+          - minimal
+          - mid
+          - full
+
+      kernel_branch:
+        description: "内核分支 (default=不传, 由板卡 KERNEL_TARGET 自己定 = 官方行为)"
+        type: choice
+        required: false
+        default: default
+        options:
+          - default
+          - vendor
+          - current
+          - edge
+          - legacy
+
+      release:
+        description: "发行版 (default=不传, 由 armbian 按板卡 DEFAULT_RELEASE 定 = 官方行为)"
+        type: choice
+        required: false
+        default: default
+        options:
+          - default
+          - noble
+          - bookworm
+          - trixie
+          - jammy
+          - resolute
+          - forky
+
+      compress:
+        description: "镜像压缩格式"
+        type: choice
+        required: false
+        default: xz
+        options:
+          - xz
+          - 7z
+          - none
+
+      build_ref:
+        description: "armbian/build 引用 (分支/标签; 主线是 main, master 是旧分支)"
+        type: string
+        required: false
+        default: "main"
+
+      runner:
+        description: "运行器 (arm64 板选 ubuntu-24.04-arm 可原生编译, 免 qemu 且更快)"
+        type: choice
+        required: false
+        default: ubuntu-latest
+        options:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+
+      kernel_uboot_mode:
+        description: "内核 + U-Boot 构件来源 (reuse=复用历史已编译 debs; fresh=源码全新编译; fresh-strict=连 rootfs/远程 OCI 也全部禁用)"
+        type: choice
+        required: false
+        default: reuse
+        options:
+          - reuse
+          - fresh
+          - fresh-strict
+
+      cache_tag:
+        description: "指定历史缓存基线: 填本 workflow 的构建 run number; 留空 = 自动选最新一次"
+        type: string
+        required: false
+        default: ""
+
+      save_cache:
+        description: "把本次编译产物存成新的历史基线 (供以后 reuse / cache_tag 选用)"
+        type: boolean
+        required: false
+        default: true
+
+      publish_release:
+        description: "构建成功后发布到 GitHub Releases"
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    # 340 而不是 360: GitHub job 硬上限就是 360 分钟，撞线会被杀在
+    # artifact / 日志上传中途（产物丢失、Release 半截）。留 20 分钟给收尾。
+    timeout-minutes: 340
+    permissions:
+      contents: write    # 发布 Release 需要
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space (构建需要 ~50GB)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          toolchain: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: 注册 QEMU binfmt (跨架构 arm64 构建必需)
+        run: |
+          set -euo pipefail
+          # x86 runner 上构建 arm64 镜像, armbian 会在 rootfs 阶段 chroot 进 arm64,
+          # 需要 binfmt_misc + qemu-aarch64-static。用 docker/tonistiigi/binfmt 注册
+          # (自带 fix-binary 标志, chroot 内也能用); 不走 apt 装 qemu-user-static ——
+          # 新版 runner 镜像里该包已无安装候选, 会 'has no installation candidate' 退 100。
+          if [ "$(uname -m)" = "aarch64" ]; then
+            echo "原生 arm64 runner, 无需 qemu binfmt"
+            exit 0
+          fi
+          PLAT=arm64,arm
+          docker run --privileged --rm tonistiigi/binfmt --install "$PLAT"
+          echo "--- binfmt_misc 已注册:"
+          ls /proc/sys/fs/binfmt_misc/
+
+      - name: Clone armbian/build (${{ inputs.build_ref }})
+        env:
+          BUILD_REF: ${{ inputs.build_ref }}
+        run: |
+          set -euo pipefail
+          [ -n "${BUILD_REF}" ] || { echo "::error::build_ref 为空"; exit 1; }
+          # build_ref 是自由文本：原样内插进 run: 时 `main"; curl … | sh; #` 会以
+          # runner 令牌执行任意命令，故一律经 env 传值再引用。
+          git clone --depth=1 --branch "${BUILD_REF}" \
+            https://github.com/armbian/build armbian-build
+
+      - name: "同步板卡硬件定义 (official 档: 不含 overlay/自定义脚本/板级扩展)"
+        env:
+          IN_BOARD: ${{ inputs.board }}
+        run: bash scripts/sync-board-to-build.sh "${IN_BOARD}" armbian-build official
+
+      - name: 核对注入范围 (扩展树里只应有 cn-timezone + ntp-boot-sync)
+        run: |
+          set -euo pipefail
+          cd armbian-build/userpatches/extensions
+          got="$(ls -1 | LC_ALL=C sort | paste -sd, -)"
+          want="cn-timezone.sh,ntp-boot-sync.sh"
+          if [ "${got}" != "${want}" ]; then
+            echo "::error::官方档扩展树内容与白名单不符: 实际 ${got} / 应为 ${want}"
+            exit 1
+          fi
+          echo "扩展注入核对通过: ${got}"
+          # 顺带确认没有本仓软件定制残留（overlay / customize-image.sh 都不该出现）
+          cd ../..
+          for bad in userpatches/overlay userpatches/customize-image.sh; do
+            if [ -e "${bad}" ]; then
+              echo "::error::官方档构建树里出现了本仓软件定制: ${bad}"
+              exit 1
+            fi
+          done
+          echo "软件定制残留核对通过: 无 overlay / 无 customize-image.sh"
+
+      - name: 计算构件缓存键 (kernel/u-boot 与 rootfs 分离)
+        id: cache-key
+        env:
+          IN_BOARD: ${{ inputs.board }}
+          IN_REL: ${{ inputs.release }}
+          IN_SYS: ${{ inputs.system_type }}
+          IN_DE: ${{ inputs.desktop_environment }}
+          IN_TIER: ${{ inputs.desktop_tier }}
+          IN_KB: ${{ inputs.kernel_branch }}
+          IN_REF: ${{ inputs.build_ref }}
+          IN_TAG: ${{ inputs.cache_tag }}
+          KU_HASH: ${{ hashFiles(format('boards/{0}/config/**', inputs.board), format('boards/{0}/patch/**', inputs.board), format('boards/{0}/userpatches/kernel/**', inputs.board), format('boards/{0}/userpatches/u-boot/**', inputs.board)) }}
+          ROOTFS_HASH: ${{ hashFiles('common/extensions/cn-timezone.sh', 'common/extensions/ntp-boot-sync.sh', 'scripts/**') }}
+        run: |
+          set -euo pipefail
+          [[ "${IN_TAG}" =~ ^[0-9]+$ || -z "${IN_TAG}" ]] \
+            || { echo "::error::cache_tag 只能是构建 run number (纯数字), 收到 '${IN_TAG}'"; exit 1; }
+          # 缓存键刻意与另外四条入口分开前缀（armbian-official-*）：官方档的 rootfs 里
+          # 没有中文桌面/播放器栈，和其它入口的 rootfs 不能互相复用，混用等于把定制塞回去。
+          REF="${IN_REF//\//_}"
+          PREFIX="armbian-official"
+          DEBS_BASE="${PREFIX}-debs-${IN_BOARD}-${IN_REL}-${IN_KB}-${REF}-${KU_HASH}-v1"
+          ROOTFS_BASE="${PREFIX}-rootfs-${IN_BOARD}-${IN_REL}-${IN_SYS}-${IN_DE}-${IN_TIER}-${REF}-${ROOTFS_HASH}-v1"
+          SUFFIX="r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}"
+          if [ -n "${IN_TAG}" ]; then
+            DEBS_RESTORE="${DEBS_BASE}-r${IN_TAG}-a1"
+            ROOTFS_RESTORE="${ROOTFS_BASE}-r${IN_TAG}-a1"
+          else
+            DEBS_RESTORE="${DEBS_BASE}-auto"
+            ROOTFS_RESTORE="${ROOTFS_BASE}-auto"
+          fi
+          {
+            echo "debs_restore=${DEBS_RESTORE}"
+            echo "debs_save=${DEBS_BASE}-${SUFFIX}"
+            echo "rootfs_restore=${ROOTFS_RESTORE}"
+            echo "rootfs_save=${ROOTFS_BASE}-${SUFFIX}"
+            echo "tag=${IN_TAG}"
+            echo "debs_restore_keys<<DEBS_EOF"
+            if [ -n "${IN_TAG}" ]; then echo "${DEBS_BASE}-r${IN_TAG}-"; fi
+            echo "${DEBS_BASE}-"
+            echo "DEBS_EOF"
+            echo "rootfs_restore_keys<<ROOTFS_EOF"
+            if [ -n "${IN_TAG}" ]; then echo "${ROOTFS_BASE}-r${IN_TAG}-"; fi
+            echo "${ROOTFS_BASE}-"
+            echo "ROOTFS_EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "kernel/u-boot 缓存基线: ${DEBS_BASE}-"
+          echo "rootfs 缓存基线       : ${ROOTFS_BASE}-"
+          echo "本次保存为            : ...-${SUFFIX}  (以后 cache_tag 填 ${GITHUB_RUN_NUMBER} 即可精确复用)"
+
+      - name: 恢复历史 kernel/u-boot debs (reuse 模式)
+        id: debs-cache
+        if: ${{ inputs.kernel_uboot_mode == 'reuse' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: armbian-build/output/debs
+          key: ${{ steps.cache-key.outputs.debs_restore }}
+          restore-keys: ${{ steps.cache-key.outputs.debs_restore_keys }}
+
+      - name: 恢复 rootfs 缓存
+        id: rootfs-cache
+        if: ${{ inputs.kernel_uboot_mode != 'fresh-strict' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: armbian-build/cache/rootfs
+          key: ${{ steps.cache-key.outputs.rootfs_restore }}
+          restore-keys: ${{ steps.cache-key.outputs.rootfs_restore_keys }}
+
+      - name: 校验指定的历史缓存基线
+        if: ${{ inputs.cache_tag != '' }}
+        env:
+          IN_TAG: ${{ inputs.cache_tag }}
+          DEBS_MATCHED: ${{ steps.debs-cache.outputs.cache-matched-key }}
+          ROOTFS_MATCHED: ${{ steps.rootfs-cache.outputs.cache-matched-key }}
+          MODE: ${{ inputs.kernel_uboot_mode }}
+        run: |
+          set -euo pipefail
+          if [ "${MODE}" = "reuse" ] && [[ "${DEBS_MATCHED}" != *"-r${IN_TAG}-"* ]]; then
+            echo "::error::指定的历史基线 r${IN_TAG} 未命中 (实际: ${DEBS_MATCHED:-无})。请留空 cache_tag 用自动最新，或从以往构建日志里挑一个真实的 run number。"
+            exit 1
+          fi
+          echo "历史基线 r${IN_TAG}: debs='${DEBS_MATCHED:-未恢复(fresh)}' rootfs='${ROOTFS_MATCHED:-无}'"
+
+      - name: "全新编译模式: 清空历史 kernel/u-boot debs"
+        if: ${{ inputs.kernel_uboot_mode != 'reuse' }}
+        env:
+          MODE: ${{ inputs.kernel_uboot_mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p armbian-build/output/debs
+          n=$(find armbian-build/output/debs -mindepth 1 -maxdepth 2 -type f | wc -l)
+          find armbian-build/output/debs -mindepth 1 -maxdepth 2 -type f -delete
+          echo "::notice::已跳过历史 debs 缓存并清空 ${n} 个文件, kernel/u-boot 将从源码编译"
+          if [ "${MODE}" = "fresh-strict" ]; then
+            echo "::notice::fresh-strict: 额外传 ARTIFACT_IGNORE_CACHE=yes, 连 rootfs 与远程 OCI 缓存也全部禁用 (最慢)"
+          else
+            echo "::notice::fresh: rootfs 缓存仍复用, 只有 kernel/u-boot 全新编译"
+          fi
+
+      - name: 组装构建参数 (官方默认 + 系统类型)
+        id: args
+        env:
+          IN_BOARD: ${{ inputs.board }}
+          IN_SYS: ${{ inputs.system_type }}
+          IN_DE: ${{ inputs.desktop_environment }}
+          IN_TIER: ${{ inputs.desktop_tier }}
+          IN_KB: ${{ inputs.kernel_branch }}
+          IN_REL: ${{ inputs.release }}
+          IN_COMPRESS: ${{ inputs.compress }}
+        run: |
+          set -euo pipefail
+          BOARD="${IN_BOARD}"
+
+          # ---- 1. 系统类型 (桌面 / 非桌面) ----
+          # 官方语义：BUILD_DESKTOP=yes 出桌面；两者都 no 是 server（带标准工具集）；
+          # BUILD_MINIMAL=yes 是 minimal（裸命令行）。BUILD_DESKTOP 优先级更高。
+          case "${IN_SYS}" in
+            desktop) BUILD_DESKTOP=yes; BUILD_MINIMAL=no  ;;
+            minimal) BUILD_DESKTOP=no;  BUILD_MINIMAL=yes ;;
+            *)       BUILD_DESKTOP=no;  BUILD_MINIMAL=no  ;;
+          esac
+
+          ARGS="BOARD=${BOARD} BUILD_DESKTOP=${BUILD_DESKTOP} BUILD_MINIMAL=${BUILD_MINIMAL}"
+
+          # ---- 2. 桌面向：DE 与 tier 必须显式传 ----
+          # 上游 lib/functions/configuration/config-desktop.sh 里 DE 选择与 tier 选择
+          # 各自是「值为空才弹 dialog_menu」，CI 无 TTY → 弹不出来直接挂。
+          # tier 的空值兜底是 mid（config-desktop.sh:160），故下拉默认就给 mid，等价官方行为。
+          if [ "${BUILD_DESKTOP}" = "yes" ]; then
+            # 板卡定义在官方里是 .conf，在本仓导入的副本里多为 .csc（两块同名不同后缀）→ 两个路径都试。
+            # ⚠️ 必须 || true：sed 遇到不存在的文件返回 1，而本步骤开了 pipefail，
+            #    裸赋值会让整条管道失败 → set -e 直接中止（同类坑见 rk35xx-chinese-desktop.sh:255 注释）。
+            FAMILY=$(sed -n 's/^BOARDFAMILY=//p' \
+              "armbian-build/config/boards/${BOARD}.csc" \
+              "armbian-build/config/boards/${BOARD}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
+            ARCH=$(sed -n 's/^ARCH=//p' "armbian-build/config/sources/families/${FAMILY}.conf" 2>/dev/null | tr -d '"' | head -1 || true)
+            ARCH="${ARCH:-arm64}"
+            case "${ARCH}:${IN_DE}" in
+              armhf:gnome|armhf:kde-plasma|armhf:budgie)
+                echo "::error::${IN_DE} 不支持 ${ARCH} (板卡 ${BOARD} / 家族 ${FAMILY}); 请改选 xfce / cinnamon / mate / lxqt / i3-wm"
+                exit 1 ;;
+            esac
+            ARGS="${ARGS} DESKTOP_ENVIRONMENT=${IN_DE} DESKTOP_TIER=${IN_TIER}"
+            echo "桌面: ${IN_DE} / 档位 ${IN_TIER} / 架构 ${ARCH}"
+          fi
+
+          # ---- 3. 分支 / 发行版：选 default 就【不传】，交给 armbian 官方默认 ----
+          # BRANCH 不传 → 取板卡 KERNEL_TARGET 的第一项；RELEASE 不传 → 取 DEFAULT_RELEASE。
+          # 这是「按官方默认」的关键：本仓 build.env 里那些 BRANCH/RELEASE 偏好一律不参与。
+          [ "${IN_KB}" != "default" ] && ARGS="${ARGS} BRANCH=${IN_KB}"
+          [ "${IN_REL}" != "default" ] && ARGS="${ARGS} RELEASE=${IN_REL}"
+          RELShown="${IN_REL}"; [ "${RELShown}" = "default" ] && RELShown="板卡默认"
+          KBShown="${IN_KB}";    [ "${KBShown}" = "default" ] && KBShown="板卡默认(KERNEL_TARGET 首项)"
+
+          # ---- 4. 扩展：只有中国化两件套 ----
+          # 官方档【不读 build.env】，所以这里给的是全量而非叠加，不含任何板级/播放器/中文桌面扩展。
+          ARGS="${ARGS} ENABLE_EXTENSIONS=cn-timezone,ntp-boot-sync"
+
+          # ---- 5. 压缩格式 ----
+          case "${IN_COMPRESS}" in
+            7z)   COMPRESS="sha,img,7z" ;;
+            none) COMPRESS="sha,img"    ;;
+            *)    COMPRESS="sha,img,xz" ;;
+          esac
+
+          echo "args=${ARGS}" >> "$GITHUB_OUTPUT"
+          echo "compress=${COMPRESS}" >> "$GITHUB_OUTPUT"
+          echo "release=${RELShown}" >> "$GITHUB_OUTPUT"
+          echo "branch=${KBShown}" >> "$GITHUB_OUTPUT"
+
+      - name: 构建摘要
+        env:
+          S_BOARD: ${{ inputs.board }}
+          S_SYS: ${{ inputs.system_type }}
+          S_DE: ${{ inputs.desktop_environment }}
+          S_TIER: ${{ inputs.desktop_tier }}
+          S_MODE: ${{ inputs.kernel_uboot_mode }}
+          S_TAG: ${{ inputs.cache_tag }}
+          S_ARGS: ${{ steps.args.outputs.args }}
+          S_KB: ${{ steps.args.outputs.branch }}
+          S_REL: ${{ steps.args.outputs.release }}
+        run: |
+          # 全部走 env：内插进 heredoc 的 inputs.*（尤其 board 这类自由文本）会被 shell
+          # 二次展开，`$(…)` 就地执行。
+          BASELINE="${S_TAG}"; [ -n "${S_TAG}" ] || BASELINE="最新"
+          DESK=""
+          [ "${S_SYS}" = "desktop" ] && DESK="   桌面: ${S_DE}/${S_TIER}"
+          cat <<EOF
+          ┌────────────────────────────────────────────┐
+            板卡        : ${S_BOARD}   [官方档]
+            系统类型    : ${S_SYS}${DESK}
+            内核分支    : ${S_KB}
+            发行版      : ${S_REL}
+          构件模式    : ${S_MODE}   历史基线: ${BASELINE}
+          ──────────────────────────────────────────────
+          定制内容    : 中国时区 + 开机强制 NTP 校时 + 中国 apt 源（其余同官方）
+          最终参数: ${S_ARGS}
+          EOF
+
+      - name: 编译镜像
+        env:
+          RK_STRICT_ARGS: ${{ inputs.kernel_uboot_mode == 'fresh-strict' && 'ARTIFACT_IGNORE_CACHE=yes' || '' }}
+          BUILD_ARGS: ${{ steps.args.outputs.args }}
+          BUILD_COMPRESS: ${{ steps.args.outputs.compress }}
+        # 编译步骤单独限时，留出 job 收尾（构件检查 / 产物上传 / 日志上传）的时间预算
+        timeout-minutes: 320
+        run: |
+          cd armbian-build
+          # main 分支 CLI (entrypoint.sh + commands.sh) 参数顺序任意;
+          # 仍保持 "KEY=VALUE 在前, 目标命令 build 在后" 的可读写法。
+          # EXPERT=yes 跳过社区板(.csc)的交互确认 —— 不改镜像内容，只是非交互必需。
+          # KERNEL_CONFIGURE=no 等价于非交互下的官方默认（不进 make menuconfig）。
+          # KERNEL_BTF=no：上游 armbian-kernel.sh 在未显式设 no 时会开 eBPF+BTF 并要求
+          #   ~6.4GB 可用内存，不够就 exit_with_error；runner 只有 2 vCPU/7GB 级，
+          #   故关掉它（只影响内核调试信息，不影响功能），也省下大量编译时间与镜像体积。
+          # DOWNLOAD_MIRROR=china：中国 apt 源（Debian→清华，Ubuntu 非 amd64→清华 ubuntu-ports）。
+          ./compile.sh \
+            ${BUILD_ARGS} \
+            KERNEL_CONFIGURE=no \
+            KERNEL_BTF=no \
+            EXPERT=yes \
+            SHARE_LOG=yes \
+            DOWNLOAD_MIRROR=china \
+            COMPRESS_OUTPUTIMAGE=${BUILD_COMPRESS} \
+            ${RK_STRICT_ARGS} \
+            build
+
+      - name: 检查可保存的构件
+        id: cache-payload
+        if: ${{ success() && inputs.save_cache }}
+        run: |
+          set -euo pipefail
+          DEBS=no; ROOTFS=no
+          [ -d armbian-build/output/debs ] && [ -n "$(ls -A armbian-build/output/debs 2>/dev/null)" ] && DEBS=yes
+          [ -d armbian-build/cache/rootfs ] && [ -n "$(ls -A armbian-build/cache/rootfs 2>/dev/null)" ] && ROOTFS=yes
+          echo "debs=${DEBS}" >> "$GITHUB_OUTPUT"
+          echo "rootfs=${ROOTFS}" >> "$GITHUB_OUTPUT"
+          echo "待保存构件: debs=${DEBS} rootfs=${ROOTFS}"
+
+      - name: 保存 kernel/u-boot debs 为新历史基线
+        if: ${{ success() && inputs.save_cache && steps.cache-payload.outputs.debs == 'yes' && (inputs.kernel_uboot_mode != 'reuse' || steps.debs-cache.outputs.cache-matched-key == '') }}
+        uses: actions/cache/save@v4
+        with:
+          path: armbian-build/output/debs
+          key: ${{ steps.cache-key.outputs.debs_save }}
+
+      - name: 保存 rootfs 为新历史基线
+        if: ${{ success() && inputs.save_cache && steps.cache-payload.outputs.rootfs == 'yes' && steps.rootfs-cache.outputs.cache-matched-key == '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: armbian-build/cache/rootfs
+          key: ${{ steps.cache-key.outputs.rootfs_save }}
+
+      - name: 上传镜像产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: armbian-official-${{ inputs.board }}-${{ inputs.system_type }}-${{ github.run_number }}
+          path: |
+            armbian-build/output/images/**/*.img*
+            armbian-build/output/images/**/*.sha
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: 发布镜像到 GitHub Releases
+        if: ${{ success() && inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOARD_NAME: ${{ inputs.board }}
+          SYS_NAME: ${{ inputs.system_type }}
+          DE_NAME: ${{ inputs.desktop_environment }}
+          TIER_NAME: ${{ inputs.desktop_tier }}
+          BUILD_ARGS: ${{ steps.args.outputs.args }}
+          BUILD_REF: ${{ inputs.build_ref }}
+        run: |
+          set -euo pipefail
+          # tag 里带 official 段：同一块板同一天既出官方档又出标准版时两者不能互相覆盖。
+          DATE_TAG="$(date -u +%Y%m%d)"
+          TAG="${BOARD_NAME}-official-${DATE_TAG}-r${GITHUB_RUN_NUMBER}"
+          IMG_DIR="armbian-build/output/images"
+
+          # GitHub Release 单文件上限 2GiB; 超限文件仅留在 Artifacts
+          ASSETS=()
+          shopt -s nullglob
+          for f in "${IMG_DIR}"/*; do
+            sz=$(stat -c%s "$f")
+            if [ "$sz" -gt 2147483648 ]; then
+              echo "::warning::$(basename "$f") $(numfmt --to=iec "$sz") 超过 2GiB, 不进 Release (仅 Artifacts)"
+              continue
+            fi
+            ASSETS+=("$f")
+          done
+          if [ ${#ASSETS[@]} -eq 0 ]; then
+            echo "::error::没有可发布的镜像文件"
+            exit 1
+          fi
+
+          SHAS=""
+          for f in "${ASSETS[@]}"; do
+            case "$f" in *.img*) SHAS+="$(basename "$f")  $(awk '{print $1}' "$f.sha" 2>/dev/null || sha256sum "$f" | awk '{print $1}')\n" ;; esac
+          done
+
+          SYS_DESC="${SYS_NAME}"
+          [ "${SYS_NAME}" = "desktop" ] && SYS_DESC="桌面 (${DE_NAME} / ${TIER_NAME})"
+
+          NOTES="## Armbian 官方档镜像 — ${BOARD_NAME}
+
+          除「中国时区 + 每次开机强制 NTP 校时 + 中国 apt 源」之外，与官方 armbian 构建一致：
+          不含本仓的 overlay / customize-image / 板级扩展 / 中文桌面 / 播放器硬解栈 / DTB 过滤，
+          也不建默认用户、不设口令、不配自动登录 —— **首次开机是官方 armbian 设置向导**。
+
+          | 项 | 值 |
+          |---|---|
+          | 板卡 | ${BOARD_NAME} |
+          | 系统类型 | ${SYS_DESC} |
+          | 构建参数 | \`${BUILD_ARGS}\` |
+          | armbian/build 引用 | ${BUILD_REF} |
+          | 构建时间 (UTC) | $(date -u '+%Y-%m-%d %H:%M') |
+
+          ### 烧写
+          \`\`\`bash
+          xzcat *.img.xz | sudo dd of=/dev/sdX bs=4M status=progress
+          # 或 balenaEtcher 直接烧 .img.xz
+          \`\`\`
+
+          ### 校验
+          \`\`\`
+          ${SHAS}
+          \`\`\`
+          [构建日志](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+          "
+
+          if gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在 (rerun 同号), 覆盖资产"
+            gh release upload "${TAG}" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Armbian 官方档 ${BOARD_NAME} ${DATE_TAG} #${GITHUB_RUN_NUMBER}" \
+              --notes "${NOTES}"
+          fi
+          echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+      - name: 上传构建日志 (失败时)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: official-build-log-${{ inputs.board }}-${{ github.run_number }}
+          path: armbian-build/output/logs/**
+          retention-days: 90
