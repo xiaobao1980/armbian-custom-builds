@@ -675,15 +675,40 @@ jobs:
           [构建日志](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
           "
 
-          if gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release ${TAG} 已存在 (rerun 同号), 覆盖资产"
-            gh release upload "${TAG}" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "${TAG}" "${ASSETS[@]}" \
+          # 建 release 与传资产拆开，且逐个核对补传。gh release create 带资产时任一
+          # 失败会回滚删掉整个 release；新建 release 的 id 在 uploads/API 后端还有
+          # 数十秒最终一致性窗口，紧随的并行上传会撞 404，--clobber 整批重试又因
+          # 按名查不到已存在资产报 422（build-kernel run 51901597510 实证，修复见
+          # commit 261278a）。每轮以 release 上实际的资产清单为准，缺哪个补哪个。
+          if ! gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
               --repo "$GITHUB_REPOSITORY" \
               --title "Armbian 官方档 ${BOARD_NAME} ${DATE_TAG} #${GITHUB_RUN_NUMBER}" \
               --notes "${NOTES}"
+          else
+            echo "Release ${TAG} 已存在 (rerun 同号), 复用"
           fi
+          sleep 20
+          for round in 1 2 3 4 5; do
+            HAVE="$(gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+            MISSING=0
+            for f in "${ASSETS[@]}"; do
+              n="$(basename "$f")"
+              printf '%s\n' "$HAVE" | grep -Fxq "$n" && continue
+              gh release upload "${TAG}" "$f" --repo "$GITHUB_REPOSITORY" --clobber \
+                || echo "::warning::第 ${round} 轮补传 ${n} 未成功, 下一轮再试"
+              MISSING=1
+            done
+            [ "${MISSING}" = "0" ] && break
+            sleep 20
+          done
+          # 终验：以 release 上的资产清单为准，缺一个就报失败，绝不静默出半个 release。
+          HAVE="$(gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for f in "${ASSETS[@]}"; do
+            n="$(basename "$f")"
+            printf '%s\n' "$HAVE" | grep -Fxq "$n" \
+              || { echo "::error::Release ${TAG} 缺少资产 ${n}"; exit 1; }
+          done
           echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
 
       - name: 上传构建日志 (失败时)
