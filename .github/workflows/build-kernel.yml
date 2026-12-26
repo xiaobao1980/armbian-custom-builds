@@ -376,15 +376,33 @@ jobs:
           else
             echo "Release ${TAG} 已存在 (rerun 同号), 复用"
           fi
-          UPLOADED=0
-          for attempt in 1 2 3; do
-            if gh release upload "${TAG}" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber; then
-              UPLOADED=1; break
-            fi
-            echo "::warning::资产上传第 ${attempt} 次失败 (常见为 release id 未同步的 404), 15s 后重试"
-            sleep 15
+          # 建 release 与传资产必须拆开，且要逐个核对补传。gh release upload 是并行
+          # 传多个文件的，而新建 release 的 id 在 uploads/API 后端有数十秒的最终一致性
+          # 窗口，整批重试会陷入：第 1 轮某文件 404 其余成功 → 第 2 轮 --clobber 按
+          # 名字查已存在资产又查不到 → 422 already exists → 第 3 轮删旧资产 id 又 404
+          # （run 51901597510 三连败即此，release 建好却漏了 linux-image）。
+          # 所以每轮先看 release 上实际有哪些资产，缺哪个补哪个，422 当成功处理。
+          sleep 20
+          for round in 1 2 3 4 5; do
+            HAVE="$(gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+            MISSING=0
+            for f in "${ASSETS[@]}"; do
+              n="$(basename "$f")"
+              printf '%s\n' "$HAVE" | grep -Fxq "$n" && continue
+              gh release upload "${TAG}" "$f" --repo "$GITHUB_REPOSITORY" --clobber \
+                || echo "::warning::第 ${round} 轮补传 ${n} 未成功, 下一轮再试"
+              MISSING=1
+            done
+            [ "${MISSING}" = "0" ] && break
+            sleep 20
           done
-          [ "${UPLOADED}" = "1" ] || { echo "::error::资产上传重试 3 次仍失败"; exit 1; }
+          # 终验：以 release 上的资产清单为准，缺一个就报失败，绝不静默出半个 release。
+          HAVE="$(gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for f in "${ASSETS[@]}"; do
+            n="$(basename "$f")"
+            printf '%s\n' "$HAVE" | grep -Fxq "$n" \
+              || { echo "::error::Release ${TAG} 缺少资产 ${n}"; exit 1; }
+          done
           echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
 
       - name: 上传构建日志 (失败时)
