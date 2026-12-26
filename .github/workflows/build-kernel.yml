@@ -364,15 +364,27 @@ jobs:
           [构建日志](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
           "
 
-          if gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release ${TAG} 已存在 (rerun 同号), 覆盖资产"
-            gh release upload "${TAG}" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "${TAG}" "${ASSETS[@]}" \
+          # 建 release 与传资产必须拆开：gh release create 带资产时若任一上传失败
+          # 会把整个 release 回滚删掉，且新建 release 的 id 在 uploads.github.com
+          # 侧有最终一致性窗口，紧随的资产上传会撞 HTTP 404
+          # （run 51895098779 即栽在此：deb 全编好了，linux-dtb 上传 404 → 整个 release 没了）。
+          if ! gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
               --repo "$GITHUB_REPOSITORY" \
               --title "Kernel ${BOARD_NAME} ${BRANCH_NAME} ${DATE_TAG} #${GITHUB_RUN_NUMBER}" \
               --notes "${NOTES}"
+          else
+            echo "Release ${TAG} 已存在 (rerun 同号), 复用"
           fi
+          UPLOADED=0
+          for attempt in 1 2 3; do
+            if gh release upload "${TAG}" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber; then
+              UPLOADED=1; break
+            fi
+            echo "::warning::资产上传第 ${attempt} 次失败 (常见为 release id 未同步的 404), 15s 后重试"
+            sleep 15
+          done
+          [ "${UPLOADED}" = "1" ] || { echo "::error::资产上传重试 3 次仍失败"; exit 1; }
           echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
 
       - name: 上传构建日志 (失败时)
