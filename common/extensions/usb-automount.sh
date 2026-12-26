@@ -45,10 +45,34 @@
 #      三条路径可以同时跑，不会互相踩。
 #    · 系统盘保护：根分区所在整块盘（从 USB / SATA 启动的板子）不参与自动挂载，
 #      避免把 / 或 /boot 再挂一遍、或把系统盘的其它分区当成数据盘。
-#    · 只认 ID_BUS==usb，eMMC/SD 卡（mmcblk*）不动 —— 那是系统盘常见的载体。
+#    · 只认物理挂在 USB 总线下的盘（sysfs 上溯找 bMaxPower，不看 ID_BUS）；eMMC/SD 卡
+#      （mmcblk*）与内置 SATA/NVMe 一律不动 —— 那是系统盘常见的载体。
 #    · 残留回收：每次进挂载助手（add / remove 两条路径）先 sweep_stale 一遍 —— 把 TARGET
 #      在 /mnt/usb* 下但设备节点已消失的死挂载摘掉、空目录删掉。硬拔时 remove 事件可能
 #      根本没派发，留下的记录会让下次插盘被「撞名让路」推到 /mnt/usb-2，看着像挂错了盘。
+#    · 挂载/卸载实际发生在 pid1 的上下文：udev 规则只负责 `systemd-run --no-block` 把活儿
+#      交给 systemd。systemd ≥ v254 的 udevd worker 带 PrivateMounts=yes + syscall 沙箱，
+#      在 worker 里 mount() 直接 EPERM（resolute / systemd 259 板上实测），直调脚本会退化成
+#      「日志说挂了、盘其实没挂」。详见第 3 步规则里的注释与实测记录。
+#    · 队列限流：整盘 add 事件顺手把 blk-mq 的 nr_requests 压到 USB_MOUNT_QUEUE_DEPTH（默认 4）。
+#      这条是为了绕 JMS583 一类 USB 桥片的深队列挂死，与挂载无关但同源同生命周期，故落在本扩展，
+#      详见「已知坑：深队列会把桥片打进错误恢复循环」。
+#
+#  已知坑：深队列会把桥片打进错误恢复循环（cm3588-nas + JMS583 盒 + ADATA SX8200PNP 2TB 实测）
+#  ---------------------------------------------------------------------------
+#  同一块盘、同样的 P1~P9 压测，只改 blk-mq 在途命令数，结论完全相反：
+#    · nr_requests=60（内核默认）走 hub：P3 持续写累计约 8GiB 处 30 条命令集体 DID_TIME_OUT，
+#      内核反复 reset 整条链路，盘最后容量读成 0B，**必须物理断电**才恢复（authorized=0/1 和
+#      软重启都不断 Vbus，试过全部无效）。
+#    · nr_requests=60 直插板口：从第一个大直读就崩（O_DIRECT 读 4GiB 只用 11.3s→144.9s，
+#      361.1 → 28.3 MB/s），`uas_eh_abort_handler` ×44、`Sense Key: Hardware Error`
+#      `ASC=0x44`+厂商 `ASCQ=0x81`、块层真 I/O 错误 64 次，落在 sda2 起始的元数据区；
+#      同期间 `uas_eh_device_reset_handler success` ×11 —— USB 侧能复位、命令仍报硬件错，
+#      说明失败点在桥片↔NVMe 那一跳，不是板口供电不足（枚举、SuperSpeed、直写 183.5 MB/s 全正常）。
+#    · nr_requests=4（盘经外接供电 hub）：P1~P9 全程零异常 dmesg，3000 个小文件 md5 与 1GiB
+#      随机文件 sha256 在 5 轮模拟插拔后逐字节一致，SMART 媒体错误仍为 0。
+#  代价很小：O_DIRECT 顺序写 178.8 vs 183.5 MB/s（2.5%）、顺序读 361.1 vs 377.8 MB/s（4.4%）。
+#  所以默认开启限流；不想要就在 /etc/default/usb-automount 里把 USB_MOUNT_QUEUE_DEPTH 设 0。
 #
 #  安全：卸载先对单个设备 sync（限时 5 秒，卡住的 IO 不能拖住 udev 回调）再 `umount -l`
 #  （懒卸载，占用时不阻断拔出流程）—— 少了 sync 这一步，正在写的时候拔出会把页缓存
@@ -115,8 +139,8 @@ function post_armbian_repo_customize_image__usb_automount() {
 # usb-automount —— U盘/移动硬盘自动挂载助手（由 udev 规则 99-usb-automount.rules 调用）
 #   usb-automount <内核设备名>        挂载（已挂载则直接退出 = 幂等）
 #   usb-automount --remove <内核名>   卸载并清目录
-# 任何失败都只写日志并以 0 退出：udev 回调非 0 会在 journal 里刷错误，且拔插
-# 本来就不是用户能控制的事，不该污染开机。
+# 任何失败都只写日志并以 0 退出：非 0 会把 systemd-run 起的临时 unit 标成 failed，
+# 在 journal 里刷一片红字，而拔插本来不是用户能控制的事，不该污染开机日志。
 set -u
 LOG=/var/log/usb-automount.log
 CONF=/etc/default/usb-automount
@@ -141,6 +165,14 @@ USB_MOUNT_GID=${USB_MOUNT_GID:-$(id -g "${USB_MOUNT_UID%%[!0-9]*}" 2>/dev/null |
 [[ "$USB_MOUNT_GID" =~ ^[0-9]+$ ]] || USB_MOUNT_GID="$USB_MOUNT_UID"
 
 [ $# -ge 1 ] || exit 0
+
+# 串行化：一块盘的几个分区会几乎同时派发多个 add/remove，而 systemd-run 起的临时 unit
+# 之间没有顺序保证（旧写法由 udev worker 天然排队）。两个实例并发会在「撞名让路」那段里
+# 互相看不见对方刚建的目录，结果把两块分区叠进同一个挂载点。拿一把全局锁，宁可排队不竞态。
+if command -v flock >/dev/null 2>&1 && mkdir -p /run/lock 2>/dev/null; then
+	exec 9>/run/lock/usb-automount.lock
+	flock -w 30 9 || say "LOCK 等锁超过 30s，继续执行（多半有实例卡在 IO 上）"
+fi
 
 # 把还挂在 /mnt/usb* 上、但设备节点已经没了的「死挂载」摘干净，再顺手删掉没在挂载的空目录。
 # 为什么需要：硬拔（直接断电、拔接口）时 remove 事件可能根本没派发，或派发时 umount 失败，
@@ -182,13 +214,21 @@ if [ "$1" = "--remove" ]; then
 	if [ -n "$mp" ]; then
 		# 先落盘再摘：umount -l 是懒卸载，挂载点先从目录树摘掉、等占用释放才真正断开，
 		# 正在写的时候直接摘会把页缓存留在内存里。sync 只针对这一块设备，且限时 5 秒
-		# —— 设备要是已经被拔走，sync 会卡在 IO 错误上，不能让它拖住 udev 回调。
+		# —— 设备要是已经被拔走，sync 会卡在 IO 错误上，不能让它把这次回调挂住不放。
 		if command -v timeout >/dev/null 2>&1; then
 			timeout 5 sync "$dev" 2>/dev/null || say "REMOVE $dev sync 未完成（设备可能已断开）"
 		else
 			sync "$dev" 2>/dev/null || true
 		fi
-		umount -l "$dev" 2>/dev/null && say "REMOVE $dev -> $mp 已卸载" || say "REMOVE $dev -> $mp 卸载失败"
+		# 按 TARGET 摘，不按 /dev/sdX 摘：remove 事件派发时设备节点多半已被内核删掉，
+		# util-linux 拿源设备名去反查挂载点会失败，死挂载就一直赖在表里（216 板实测）。
+		if umount -l "$mp" 2>/dev/null; then
+			say "REMOVE $dev -> $mp 已卸载"
+		elif umount -l "$dev" 2>/dev/null; then
+			say "REMOVE $dev -> $mp 已卸载（按设备名兜底）"
+		else
+			say "REMOVE $dev -> $mp 卸载失败"
+		fi
 		rmdir "$mp" 2>/dev/null   # 目录空才删得掉，别的分区还挂在里面就保留
 	else
 		say "REMOVE $dev -> 本来就没挂载"
@@ -197,13 +237,9 @@ if [ "$1" = "--remove" ]; then
 	exit 0
 fi
 
-# ---- 挂载 ----
-dev="/dev/$1"
-[ -b "$dev" ] || exit 0
-findmnt -n "$dev" >/dev/null 2>&1 && exit 0   # 已挂载 = 幂等退出
-
-# 取分区的整盘名：/sys/class/block/sda1 -> sda。整盘（无分区表的「超级软盘」U 盘）没有
-# 父盘 → 返回空让调用方跳过比较；否则它的 dirname 是 .../block，会得到字面量 "block"。
+# ---- 共用的拓扑判定 ----
+# 分区的整盘名：/sys/class/block/sda1 -> sda。整盘（无分区表的「超级软盘」U 盘）没有父盘
+# → 返回空让调用方跳过比较；否则它的 dirname 是 .../block，会得到字面量 "block"。
 parent_of() {
 	local p d
 	p=$(readlink -f "/sys/class/block/$1" 2>/dev/null) || return 0
@@ -212,7 +248,73 @@ parent_of() {
 	return 0
 }
 
-# 系统盘保护：从 USB 启动的板子，根分区本身就在 ID_BUS==usb 的命中范围里 ——
+# 这块盘（或分区）是不是挂在 USB 总线下，是就打印对应的 usb 设备名。
+# ⚠️ 不能用 udev 的 ID_BUS 判：桥片自己决定往上报什么。JMS583 报 ID_BUS=usb，RTL9210 盒
+#    把同一块 ADATA 报成 ID_BUS=ata（cm3588-nas @192.168.60.216 实测，2026-11-30），
+#    按 ID_BUS 过滤会让整盒直接跳过挂载。sysfs 上溯找 bMaxPower 才是物理事实：内置
+#    SATA/NVMe/eMMC 的祖先链上没有这个文件，且完全不依赖 udevdb 是否就绪。
+#    分区节点也有 device 软链（指向同一个 SCSI 设备），所以盘和分区都能直接传进来。
+usb_top() {
+	local d
+	d=$(readlink -f "/sys/class/block/$1/device" 2>/dev/null) || return 1
+	while [ -n "$d" ] && [ "$d" != "/" ]; do
+		[ -e "$d/bMaxPower" ] && { basename "$d"; return 0; }
+		d=$(dirname "$d")
+	done
+	return 1
+}
+
+# ---- 队列限流 ----
+# 只作用于整盘（分区节点没有 queue/ 目录），把 blk-mq 的标签池压到 USB_MOUNT_QUEUE_DEPTH。
+# 为什么在这：JMS583 一类 USB 桥片在默认 60 深度下会把命令打进错误恢复循环，最后要物理断电
+# 才能救回来；限到 4 之后同样的持续写/并发写/插拔全程零异常，O_DIRECT 吞吐只掉 2.5%~4.4%。
+# 值只从 /etc/default/usb-automount 读，规则里不写死，改完重插即生效。
+if [ "$1" = "--tune" ]; then
+	[ $# -ge 2 ] || exit 0
+	disk="${2#/dev/}"
+	[ -e "/sys/block/$disk" ] || exit 0
+	# 只限 USB 盘。开机补挂那边早期 udev 属性未必就绪，一旦落到系统盘上就是把
+	# nr_requests 砍到 4 —— 判据走 sysfs（见 usb_top）。
+	usb_top "$disk" >/dev/null || exit 0
+	depth=${USB_MOUNT_QUEUE_DEPTH:-4}
+	[[ "$depth" =~ ^[0-9]+$ ]] || depth=4
+	[ "$depth" = "0" ] && exit 0
+	qf="/sys/block/$disk/queue/nr_requests"
+	# 整盘的 add 事件派发时 queue/ 目录可能还没建出来（块层注册晚于 device_add），写早了是
+	# ENOENT —— 等它出现，最长 5 秒。
+	for _ in $(seq 1 10); do
+		[ -e "$qf" ] && break
+		sleep 0.5
+	done
+	cur=$(cat "$qf" 2>/dev/null)
+	if [ -z "$cur" ]; then
+		say "TUNE $disk 没有 $qf（内核不支持？），跳过"
+	elif [ "$cur" = "$depth" ]; then
+		exit 0
+	elif echo "$depth" >"$qf" 2>/dev/null; then
+		say "TUNE $disk nr_requests $cur -> $depth"
+	else
+		# 有 IO 在途时内核可能拒绝改深度，只记不报错：下次插盘或开机补挂还会再试
+		say "TUNE $disk 写 nr_requests=$depth 失败（当前 $cur）"
+	fi
+	exit 0
+fi
+
+# ---- 挂载 ----
+dev="/dev/$1"
+[ -b "$dev" ] || exit 0
+findmnt -n "$dev" >/dev/null 2>&1 && exit 0   # 已挂载 = 幂等退出
+
+# 总线闸门：udev 规则放宽成按 ID_PATH 匹配之后，这里必须自己再挡一道，否则任何 ID_PATH
+# 里带 usb 的设备都会走到挂载分支。分区节点的 device 软链指向同一个父设备，正常一次就中；
+# 兜一下整盘（超级软盘 U 盘无父盘）与个别驱动不给分区建 device 链的情况。
+part="${1#/dev/}"
+usb_top "$part" >/dev/null || usb_top "$(parent_of "$part")" >/dev/null || {
+	say "SKIP $1 不在 USB 总线下"
+	exit 0
+}
+
+# 系统盘保护：从 USB 启动的板子，根分区本身就在 USB 闸门的命中范围里 ——
 # 不挡的话要么把 / 再挂一遍，要么把系统盘的第二个分区（往往是 armbian 的 boot 分区）
 # 当数据盘挂出来。所以根分区所在整块盘一律跳过。
 root_src=$(findmnt -n -o SOURCE / 2>/dev/null)
@@ -299,19 +401,40 @@ USBMOUNT
 	# ---------------------------------------------------------------------
 	cat >"${rulesdir}/99-usb-automount.rules" <<'UDEVRULE'
 # USB 存储自动挂载（由 armbian-custom-builds 的 usb-automount 扩展写入）
-# 只认 ID_BUS==usb：eMMC/SD（mmcblk*）与内置 SATA 一律不动，那些通常是系统盘。
-ACTION=="add", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{ID_FS_TYPE}!="", \
-	RUN+="/usr/local/bin/usb-automount %k"
-ACTION=="remove", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", \
-	RUN+="/usr/local/bin/usb-automount --remove %k"
+# 只认物理挂在 USB 总线下的盘（ID_PATH 里带 usb）：eMMC/SD（mmcblk*）与内置 SATA 一律不动，
+# 那些通常是系统盘。为什么不用 ID_BUS：RTL9210 盒把 NVMe 报成 ID_BUS=ata，规则会整盒漏挂；
+# ID_PATH 是从 root hub 数下来的物理拓扑，桥片伪造不了。助手内部还会再用 sysfs 复核一遍。
+#
+# ⚠️ 回调必须经 systemd-run 落到 pid1 的上下文，不能直接 RUN+="/usr/local/bin/usb-automount"：
+#    systemd ≥ v254 起 systemd-udevd.service 带 PrivateMounts=yes 且挂在 syscall 沙箱里，
+#    worker 里调 mount() 直接 EPERM，umount 也只作用在 worker 自己那份挂载命名空间副本上，
+#    主机侧什么都看不到。cm3588-nas @192.168.60.216（Ubuntu resolute / systemd 259）实测：
+#    worker 自述 ns=mnt:[4026533348] ≠ 主机 mnt:[4026531841]，在 worker 里挂 tmpfs 得到
+#    「mount: /mnt/probe-ns: permission denied」—— 于是旧写法下日志写着 ADD 成功、盘其实
+#    没挂上，拔出后死挂载还留在 /proc/mounts 里指着已消失的 /dev/sda2。
+#    systemd-run 起的临时 unit 由 pid1 拉起，跑在主机命名空间、无沙箱，mount/umount 才真生效；
+#    --no-block 让 RUN 立刻返回，不拖慢 udev 事件处理。
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_PATH}=="*-usb-*", ENV{ID_FS_TYPE}!="", \
+	RUN+="/usr/bin/systemd-run --no-block --quiet /usr/local/bin/usb-automount %k"
+ACTION=="remove", SUBSYSTEM=="block", ENV{ID_PATH}=="*-usb-*", \
+	RUN+="/usr/bin/systemd-run --no-block --quiet /usr/local/bin/usb-automount --remove %k"
+
+# 队列限流：整盘（DEVTYPE==disk）插上就把 blk-mq 的 nr_requests 压下来，深度值由助手从
+# /etc/default/usb-automount 读，这里不写死。只作用于整盘是因为 queue/ 目录只在整盘下存在，
+# 而分区事件会派发好几次，重复写同一个父盘既没必要也会把日志刷乱。
+# 实测依据（同一块 2TB NVMe 装 JMS583 盒，@192.168.60.216）：默认 60 深度下从第一个大直读起
+# 就 uas_eh_abort + Sense Key Hardware Error(ASC=0x44)，最后必须断电才能恢复；限到 4 之后
+# P1~P9 全程零异常、md5/sha256 逐字节一致，O_DIRECT 吞吐只掉 2.5%~4.4%。
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_PATH}=="*-usb-*", \
+	RUN+="/usr/bin/systemd-run --no-block --quiet /usr/local/bin/usb-automount --tune %k"
 UDEVRULE
 	chmod 644 "${rulesdir}/99-usb-automount.rules"
 
 	# ---------------------------------------------------------------------
 	# 4) 开机补挂：已经插着的盘在冷插拔阶段可能因 blkid 未就绪而漏挂，
 	#    这个 oneshot 兜底轮询；全部挂完立刻退出，最长 5 分钟。
-	#    候选只取 sd* 且有 partition 属性（= 分区，不是整盘），再用 udevadm
-	#    确认 ID_BUS=usb —— 内置 SATA 在 ARM 板上也叫 sda，不能靠名字判断。
+	#    候选只取 sd*（分区 + 整盘），再用 sysfs 上溯确认物理在 USB 总线下面 —— 内置 SATA
+	#    在 ARM 板上也叫 sda，不能靠名字判断，也不能靠 udev 的 ID_BUS（见挂载助手注释）。
 	# ---------------------------------------------------------------------
 	cat >"${SDCARD}/usr/local/bin/usb-automount-boot" <<'USBBOOT'
 #!/usr/bin/env bash
@@ -323,19 +446,29 @@ ROUNDS=${USB_MOUNT_BOOT_ROUNDS:-60}
 SLEEP=${USB_MOUNT_BOOT_INTERVAL:-5}
 
 is_usb() {
-	local k="$1" bus
-	bus=$(udevadm info --query=property --name="$k" 2>/dev/null | sed -n 's/^ID_BUS=//p' | head -1)
-	# udevadm 拿不到时（早期启动/异常）宁可放过 SATA 也不误挂 eMMC：sd* 本身已排除 mmcblk
-	[ -z "$bus" ] && return 0
-	[ "$bus" = "usb" ]
+	local d
+	# 与挂载助手 usb_top 同一判据：从 sysfs 的 device 链往上找 bMaxPower。
+	# 不用 udevadm 的 ID_BUS —— RTL9210 一类盒报 ata，会整盒漏挂；早期启动 udevdb 没就绪时
+	# udevadm 还会拿不到属性，而 sysfs 节点在这已经在循环里用 glob 枚举出来了，不依赖 udev。
+	d=$(readlink -f "/sys/class/block/$1/device" 2>/dev/null) || return 1
+	while [ -n "$d" ] && [ "$d" != "/" ]; do
+		[ -e "$d/bMaxPower" ] && return 0
+		d=$(dirname "$d")
+	done
+	return 1
 }
 
 for _ in $(seq 1 "$ROUNDS"); do
 	pending=0
 	for sys in /sys/class/block/sd*; do
 		[ -e "$sys" ] || continue                 # 一个 sd* 都没有时 glob 原样保留
-		[ -e "$sys/partition" ] || continue       # 只要分区，整盘交给 udev/助手判
 		k=$(basename "$sys")
+		# 整盘：这一轮只做队列限流，挂载交给分区。udev 的 add 回调是经 systemd-run 派发的，
+		# 早期启动时 systemd 还没起来会丢事件，这里兜一遍（--tune 幂等，重复调不产生日志）。
+		if [ ! -e "$sys/partition" ]; then
+			is_usb "$k" && /usr/local/bin/usb-automount --tune "$k"
+			continue
+		fi
 		findmnt -n "/dev/$k" >/dev/null 2>&1 && continue   # 已挂载（含根分区）跳过
 		is_usb "$k" || continue                   # 内置 SATA 在 ARM 板上也叫 sda，得按总线过滤
 		pending=1
@@ -384,6 +517,9 @@ USBUNIT
 # usb-automount 可调项（改完不用重启，下次插盘即生效）
 USB_MOUNT_BASE=/mnt/usb   # 挂载基路径，实际是 基路径[-卷标]
 USB_MOUNT_WAIT=10         # 单个分区等待 blkid 认出文件系统的最长秒数
+USB_MOUNT_QUEUE_DEPTH=4   # USB 整盘的 blk-mq 在途命令上限，0 = 保持内核默认（不限流）
+# 上面这条是给 JMS583 一类桥片兜底的：默认 60 深度下持续写/大直读会把它们打进错误恢复循环，
+# 最后只能物理断电。限到 4 实测 O_DIRECT 吞吐只掉 2.5%~4.4%。确认用不到就设 0。
 # USB_MOUNT_UID=1000      # 留空则自动取 /home 下第一个真实用户；minimal 无用户时是 1000
 # USB_MOUNT_GID=1000
 USBCONF
@@ -400,6 +536,10 @@ USBCONF
 	[[ -L "${wantsdir}/usb-automount-boot.service" ]] || ok=0
 	bash -n "${SDCARD}/usr/local/bin/usb-automount" || ok=0
 	bash -n "${SDCARD}/usr/local/bin/usb-automount-boot" || ok=0
+	# 队列限流这条链路三处都得在：helper 里的分支、udev 规则、配置开关。少一处就是静默不限流。
+	grep -q -- '--tune' "${SDCARD}/usr/local/bin/usb-automount" || ok=0
+	grep -q -- '--tune' "${rulesdir}/99-usb-automount.rules" || ok=0
+	grep -q 'USB_MOUNT_QUEUE_DEPTH' "${SDCARD}/etc/default/usb-automount" || ok=0
 	if [[ "${ok}" != 1 ]]; then
 		display_alert "Extension: ${EXTENSION}" "USB 自动挂载落地校验失败" "err"
 		return 1

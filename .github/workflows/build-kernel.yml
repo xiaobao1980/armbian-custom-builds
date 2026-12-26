@@ -1,0 +1,384 @@
+name: Build Kernel .deb (板卡 / 内核分支可选)
+
+# 只编内核并产出 .deb，不做 rootfs、不出镜像。用途有两个：
+#   1. 板子上 `dpkg -i` 直接升内核，不用重刷镜像（镜像里的 /boot 与 modules 本就是这些 deb 装进去的）。
+#   2. 验证内核补丁 / defconfig 改动，省掉装包与镜像打包那大半时间。
+#
+# 上游依据（armbian/build@main，已逐条回读源码核对）：
+#   · lib/functions/cli/commands.sh:74  ["kernel"]="artifact"
+#     lib/functions/cli/commands.sh:135 ["kernel"]="WHAT='kernel' ${common_cli_artifact_vars}"
+#     → compile.sh kernel 走 artifact 捷径，只编内核，不进 rootfs / 镜像阶段。
+#     commands.sh:139 的 ["kernel-dtb"]="WHAT='kernel' KERNEL_DTB_ONLY='yes'" 只重编 dtbs，
+#     kernel-debs.sh:69 会因此跳过 linux-image 包 —— 改设备树时用它，几十分钟级别。
+#   · lib/functions/compilation/kernel-debs.sh:69-90 决定产出哪些 deb：
+#       linux-image-${BRANCH}-${LINUXFAMILY}     vmlinuz + modules + dtbs
+#       linux-dtb-${BRANCH}-${LINUXFAMILY}       仅当内核确实有 dtbs
+#       linux-headers-${BRANCH}-${LINUXFAMILY}   仅当 KERNEL_HAS_WORKING_HEADERS=yes；
+#                                                rk35xx / rockchip-rk3588 / rockchip64 / rockchip
+#                                                四个家族文件里都没有该赋值，多数情况不出 headers，
+#                                                缺它不算失败（本工作流只列清单不强制）
+#       linux-libc-dev-${BRANCH}-${LINUXFAMILY}
+#   · 内核编译是 x86 runner 上的交叉编译（ARCH=arm64 + 交叉工具链），不起 chroot，
+#     因此这里**不做** build-all 那套 QEMU binfmt 注册 —— 那一步只服务 rootfs 内的 chroot。
+#
+# 缓存说明：真正让 rerun 跳过重编的是 armbian 自己的本地构件缓存（artifacts-obtain.sh:234-249
+# 的 artifact_exists_in_local_cache 判定），它和 deb 成品都在 ${SRC}/output 下，所以缓存路径
+# 收 output/debs + output/cache 两棵。顶层 cache/（内核源码 git bundle，数 GB）故意不缓存，
+# 那部分成本由上游 ORAS git-bundle 镜像承担，塞进 Actions 缓存只会挤爆额度。
+# 前缀独立成 armbian-kernel-*：build-all 用的是 armbian-all-debs-*，而两条入口的 run number
+# 各自计数，同前缀会互相顶掉基线。
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_ref:
+        description: "armbian/build 引用 (分支/标签, 主线是 main; master 是旧分支)"
+        required: false
+        default: "main"
+        type: string
+      boards:
+        description: "参与构建的板卡目录名 (逗号分隔, 留空 = 全部)。如 h96s, cm3588-nas"
+        required: false
+        default: ""
+        type: string
+      kernel_branch:
+        description: "内核分支: auto=用各板 build.env 的 BRANCH; 其余为强制指定, 不在该板 KERNEL_TARGET 里会被守卫拦下"
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - vendor
+          - edge
+          - current
+      package_mode:
+        description: "打包范围: kernel=完整内核 deb; dtb-only=只重编 dtbs 出 linux-dtb (改设备树时用)"
+        required: false
+        default: kernel
+        type: choice
+        options:
+          - kernel
+          - dtb-only
+      ignore_cache:
+        description: "禁用构件缓存, 强制从源码重编 (改了 patch/defconfig 但缓存键没变时用)"
+        required: false
+        default: false
+        type: boolean
+      save_cache:
+        description: "把本次 output/{debs,cache} 存成新基线, 供同板卡同补丁集的下一次构建复用"
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "构建成功后把 deb 发布到 GitHub Releases (每板卡一个 tag)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # 板卡筛选逻辑与 build-all.yml 逐字一致：inputs.boards 是自由文本，既不能原样插进
+  # run:（脚本注入），也不能不校验就喂给 matrix（下游要拿它拼 boards/<x>/build.env）。
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      boards: ${{ steps.gen.outputs.boards }}
+    steps:
+      - id: gen
+        env:
+          IN_BOARDS: ${{ inputs.boards }}
+        run: |
+          set -euo pipefail
+          ALL_LIST="aio-3288c h96s am60-sa12 neardi-lz120 neardi-lz200 cm3588-nas rock-5-itx"
+          SELECTED=""
+          if [ -z "${IN_BOARDS//[[:space:]]/}" ]; then
+            SELECTED="$ALL_LIST"
+          else
+            IFS=',' read -r -a PARTS <<< "${IN_BOARDS}" || true
+            for p in "${PARTS[@]}"; do
+              p="$(printf '%s' "$p" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+              [ -n "$p" ] || continue
+              case " ${ALL_LIST} " in
+                *" ${p} "*) SELECTED="${SELECTED} ${p}" ;;
+                *) echo "::error::未知板卡 '${p}'。可选：${ALL_LIST}"; exit 1 ;;
+              esac
+            done
+          fi
+          [ -n "${SELECTED// /}" ] || { echo "::error::筛选后没有任何板卡参与构建"; exit 1; }
+          BOARDS_JSON="$(printf '%s\n' ${SELECTED} | awk 'NF && !seen[$0]++' | jq -R . | jq -sc .)"
+          echo "boards=${BOARDS_JSON}" >> "$GITHUB_OUTPUT"
+          echo "参与构建:${SELECTED}  内核分支=${{ inputs.kernel_branch }}  模式=${{ inputs.package_mode }}"
+
+  build:
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    permissions:
+      contents: write    # 发布 Release 需要
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJson(needs.matrix.outputs.boards) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          toolchain: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Clone armbian/build (${{ inputs.build_ref }})
+        env:
+          BUILD_REF: ${{ inputs.build_ref }}
+        run: |
+          set -euo pipefail
+          [ -n "${BUILD_REF}" ] || { echo "::error::build_ref 为空"; exit 1; }
+          git clone --depth=1 --branch "${BUILD_REF}" \
+            https://github.com/armbian/build armbian-build
+
+      # full 档（同步脚本的默认值）：板级 config/ + patch/ + userpatches/ 整棵进树。
+      # 内核构建真正依赖的就是 userpatches/kernel 的补丁与 defconfig，不能走 official 白名单。
+      - name: 同步板卡自定义文件
+        env:
+          IN_BOARD: ${{ matrix.board }}
+        run: bash scripts/sync-board-to-build.sh "${IN_BOARD}" armbian-build
+
+      - name: 计算内核构件缓存键
+        id: cache-key
+        env:
+          IN_BOARD: ${{ matrix.board }}
+          IN_REF: ${{ inputs.build_ref }}
+          # 哈希只覆盖内核相关输入：u-boot 的补丁不在本工作流编译，混进来会让
+          # 改 u-boot 也白白作废内核基线。
+          KU_HASH: ${{ hashFiles(format('boards/{0}/userpatches/kernel/**', matrix.board), format('boards/{0}/config/**', matrix.board), format('boards/{0}/build.env', matrix.board)) }}
+        run: |
+          set -euo pipefail
+          REF="${IN_REF//\//_}"
+          BASE="armbian-kernel-${IN_BOARD}-${{ inputs.kernel_branch }}-${{ inputs.package_mode }}-${REF}-${KU_HASH}-v1"
+          SUFFIX="r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}"
+          {
+            # 与 build-all 同样的两件套：key 是个必然落空的占位名，靠 restore-keys 前缀匹配取最新基线。
+            echo "restore_key=${BASE}-lookup"
+            echo "restore_prefix=${BASE}-"
+            echo "save_key=${BASE}-${SUFFIX}"
+          } >> "$GITHUB_OUTPUT"
+          echo "内核构件缓存基线: ${BASE}-"
+          echo "本次保存为        : ${BASE}-${SUFFIX}"
+
+      - name: 恢复历史内核构件
+        id: debs-cache
+        if: ${{ !inputs.ignore_cache }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            armbian-build/output/debs
+            armbian-build/output/cache
+          key: ${{ steps.cache-key.outputs.restore_key }}
+          restore-keys: ${{ steps.cache-key.outputs.restore_prefix }}
+
+      - name: 组装构建参数
+        id: args
+        env:
+          IN_BOARD: ${{ matrix.board }}
+          IN_BRANCH: ${{ inputs.kernel_branch }}
+        run: |
+          set -euo pipefail
+          ENV_FILE="boards/${IN_BOARD}/build.env"
+          [ -r "${ENV_FILE}" ] || { echo "::error::缺少板卡配置 ${ENV_FILE}"; exit 1; }
+          # 统一守卫之一：先点出缺哪个键再 source。下面开了 set -u，缺键只会得到
+          # 「BRANCH: unbound variable」，看不出根因。
+          bash scripts/check-build-args.sh keys "${IN_BOARD}"
+          # shellcheck disable=SC1091
+          source "${ENV_FILE}"
+          # board 用 build.env 里的真实 board id：目录名与 BOARD 不一定相同（boards/h96s → h96-m9）。
+          BRANCH_RESOLVED="${BRANCH}"
+          [ "${IN_BRANCH}" = "auto" ] || BRANCH_RESOLVED="${IN_BRANCH}"
+          # 统一守卫之二：BRANCH 是否在板卡 KERNEL_TARGET 里、RELEASE 是否存在于构建树且覆盖本板
+          # ARCH。强制拿 vendor 去编只有 edge/current 的板（aio-3288c），这里就给中文根因，
+          # 而不是等 compile.sh 深处弹 dialog 退 43。
+          bash scripts/check-build-args.sh args \
+            --tree armbian-build --board "${BOARD}" --branch "${BRANCH_RESOLVED}" --release "${RELEASE}"
+          ARGS="BOARD=${BOARD} BRANCH=${BRANCH_RESOLVED} RELEASE=${RELEASE}"
+          {
+            echo "args=${ARGS}"
+            echo "board=${BOARD}"
+            echo "branch=${BRANCH_RESOLVED}"
+          } >> "$GITHUB_OUTPUT"
+          echo "构建参数: ${ARGS} (目录名 ${IN_BOARD})"
+
+      - name: 编译内核并打包 deb
+        env:
+          BUILD_ARGS: ${{ steps.args.outputs.args }}
+          RK_STRICT_ARGS: ${{ inputs.ignore_cache && 'ARTIFACT_IGNORE_CACHE=yes' || '' }}
+          CLI_TARGET: ${{ inputs.package_mode == 'dtb-only' && 'kernel-dtb' || 'kernel' }}
+        # 单独限时 300 分钟：给核验、产物上传、日志上传留 ~40 分钟，
+        # 否则 job 级 340 分钟一响，几小时编译的成果会卡在上传中途全丢。
+        timeout-minutes: 300
+        run: |
+          cd armbian-build
+          # 命令名放最后（build-all 也是这个顺序）：kernel / kernel-dtb 都是 artifact 捷径，
+          # 只跑内核编译 + deb 打包，不进 rootfs 与镜像阶段。
+          ./compile.sh \
+            ${BUILD_ARGS} \
+            BUILD_DESKTOP=no \
+            KERNEL_CONFIGURE=no \
+            KERNEL_BTF=no \
+            EXPERT=yes \
+            SHARE_LOG=yes \
+            DOWNLOAD_MIRROR=china \
+            ${RK_STRICT_ARGS} \
+            "${CLI_TARGET}"
+
+      # deb 到底产没产、版本对不对，在这里当面核掉；否则只能等上传步骤报一句
+      # 没有上下文的 "no files found"。
+      - name: 核验 deb 产物
+        run: |
+          set -euo pipefail
+          shopt -s nullglob globstar
+          declare -A SEEN=()
+          FILES=()
+          for f in armbian-build/output/debs/*.deb armbian-build/output/debs/**/*.deb; do
+            [ -f "$f" ] || continue
+            [ -n "${SEEN[$f]:-}" ] && continue
+            SEEN[$f]=1; FILES+=("$f")
+          done
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "::error::output/debs 下没有任何 .deb"
+            echo "--- output/ 实际内容（供判断是哪儿断了）---"
+            find armbian-build/output -maxdepth 3 -type f 2>/dev/null | head -30
+            exit 1
+          fi
+          echo "=== 产出清单 ==="
+          for f in "${FILES[@]}"; do
+            printf '%-8s %s\n' "$(numfmt --to=iec "$(stat -c%s "$f")")" "$(basename "$f")"
+          done
+          echo "=== 包内元数据 ==="
+          for f in "${FILES[@]}"; do
+            echo "--- $(basename "$f")"
+            dpkg-deb -f "$f" Package Version Architecture 2>&1 | sed 's/^/    /'
+          done
+          # kernel 模式必须见着 linux-image；dtb-only 模式按上游设计压根不出 image 包，不查。
+          if [ "${{ inputs.package_mode }}" = "kernel" ]; then
+            printf '%s\n' "${FILES[@]}" | grep -q 'linux-image' \
+              || { echo "::error::kernel 模式下没出 linux-image deb，产物不完整"; exit 1; }
+          fi
+          {
+            echo "## 内核 deb 产物 — ${{ steps.args.outputs.board }}"
+            echo
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| board | \`${{ steps.args.outputs.board }}\` |"
+            echo "| BRANCH | \`${{ steps.args.outputs.branch }}\` |"
+            echo "| 模式 | ${{ inputs.package_mode }} |"
+            echo "| armbian/build | ${{ inputs.build_ref }} |"
+            echo
+            echo '```'
+            for f in "${FILES[@]}"; do printf '%s\n' "$(basename "$f")"; done
+            echo '```'
+            echo
+            echo "无 linux-headers 属正常：产出它要 KERNEL_HAS_WORKING_HEADERS=yes，rk35xx / rockchip-rk3588 家族未置该值。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 保存内核构件基线
+        if: ${{ success() && inputs.save_cache }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            armbian-build/output/debs
+            armbian-build/output/cache
+          key: ${{ steps.cache-key.outputs.save_key }}
+
+      - name: 上传 deb 产物
+        uses: actions/upload-artifact@v4
+        with:
+          # 名字一律用 matrix.board（目录名）：args 步骤失败时它的 outputs 是空的，
+          # 拿它拼名字会得到非法/重名的 artifact。
+          name: kernel-debs-${{ matrix.board }}-${{ github.run_number }}
+          path: armbian-build/output/debs/**/*.deb
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: 发布 deb 到 GitHub Releases
+        if: ${{ success() && inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOARD_NAME: ${{ steps.args.outputs.board }}
+          BRANCH_NAME: ${{ steps.args.outputs.branch }}
+          BUILD_REF: ${{ inputs.build_ref }}
+        run: |
+          set -euo pipefail
+          DATE_TAG="$(date -u +%Y%m%d)"
+          TAG="kernel-${BOARD_NAME}-${BRANCH_NAME}-${DATE_TAG}-r${GITHUB_RUN_NUMBER}"
+          shopt -s nullglob globstar
+          ASSETS=()
+          for f in armbian-build/output/debs/*.deb armbian-build/output/debs/**/*.deb; do
+            [ -f "$f" ] || continue
+            sz=$(stat -c%s "$f")
+            # GitHub Release 单文件上限 2GiB。linux-image deb 正常在 30~80MiB，
+            # 真超了说明打包收进了不该收的东西，只留在 Artifacts 并告警。
+            if [ "$sz" -gt 2147483648 ]; then
+              echo "::warning::$(basename "$f") $(numfmt --to=iec "$sz") 超过 2GiB, 不进 Release (仅 Artifacts)"
+              continue
+            fi
+            ASSETS+=("$f")
+          done
+          [ ${#ASSETS[@]} -gt 0 ] || { echo "::error::没有可发布的 deb 文件"; exit 1; }
+
+          TABLE=""
+          for f in "${ASSETS[@]}"; do
+            VER="$(dpkg-deb -f "$f" Version 2>/dev/null || echo '?')"
+            SHA="$(sha256sum "$f" | awk '{print substr($1,1,16)}')"
+            TABLE+="| \`$(basename "$f")\` | ${VER} | ${SHA}… |"$'\n'
+          done
+
+          NOTES="## Armbian 内核 deb — ${BOARD_NAME} (${BRANCH_NAME})
+
+          | 文件 | 版本 | sha256(前16) |
+          |---|---|---|
+          ${TABLE}
+          | 项 | 值 |
+          |---|---|
+          | 板卡 | ${BOARD_NAME} |
+          | 内核分支 | ${BRANCH_NAME} |
+          | armbian/build 引用 | ${BUILD_REF} |
+          | 构建时间 (UTC) | $(date -u '+%Y-%m-%d %H:%M') |
+
+          ### 在板上升级内核
+          \`\`\`bash
+          # image / dtb / libc-dev 一起传，别只装 image
+          sudo dpkg -i linux-image-*.deb linux-dtb-*.deb linux-libc-dev-*.deb
+          sudo apt -f install          # 补依赖
+          sudo reboot
+          uname -r                     # 应等于上面表里的版本前段
+          \`\`\`
+
+          ⚠️ vendor 内核（rk35xx / rockchip-rk3588）的 dtb 在 linux-dtb 包里：只升 image
+          不升 dtb，设备树还是旧的，改过的 overlay / 节点不会生效。
+
+          [构建日志](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+          "
+
+          if gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在 (rerun 同号), 覆盖资产"
+            gh release upload "${TAG}" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Kernel ${BOARD_NAME} ${BRANCH_NAME} ${DATE_TAG} #${GITHUB_RUN_NUMBER}" \
+              --notes "${NOTES}"
+          fi
+          echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+      - name: 上传构建日志 (失败时)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-build-log-${{ matrix.board }}-${{ github.run_number }}
+          path: armbian-build/output/logs/**
+          retention-days: 90
