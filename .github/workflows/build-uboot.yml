@@ -1,0 +1,360 @@
+name: Build u-boot .deb (板卡可选)
+
+# 只编 u-boot 并产出 linux-u-boot-<BOARD>-<BRANCH> 的 .deb，不做内核、不做 rootfs、不出镜像。
+# 用途：改了 userpatches/u-boot 的补丁 / BOOTCONFIG / ATF 组合后，直接在板上装包重刷引导，
+# 不用等整条镜像流水线。
+#
+# 上游依据（armbian/build@main，已逐条回读源码核对）：
+#   · lib/functions/cli/commands.sh  ["uboot"]="artifact"，
+#     ["uboot"]="WHAT='uboot' ${common_cli_artifact_vars}"
+#     → compile.sh uboot 走 artifact 捷径，只编 u-boot（含 ATF/crust 依赖链），不进其它阶段。
+#   · lib/functions/compilation/uboot.sh:479 包名 linux-u-boot-${BRANCH}-${BOARD}，
+#     :603 control 写 Package: linux-u-boot-${BOARD}-${BRANCH}、Architecture: $ARCH，
+#     末尾 dpkg_deb_build "${uboottempdir}" "uboot" → 落 output/debs。
+#   · lib/functions/artifacts/artifact-uboot.sh:10-15 artifact 输入只有
+#     BOOTBRANCH / BOOTDIR / BOARD / BRANCH —— **不含 RELEASE**，版本哈希由
+#     u-boot git SHA、补丁目录、ATF/crust 变量与扩展 hook 体共同决定（:41-123），
+#     所以补丁一改缓存键自然变，无需手工 bump。
+#   · uboot.sh:634-653 postinst：只有 FORCE_UBOOT_UPDATE=yes 时才把引导写进启动介质，
+#     平时 `dpkg -i` 只铺文件不动 bootloader —— 这是安全的，也是升级步骤必须点明的。
+#   · u-boot 是宿主机交叉编译，不起 chroot → 不做 build-all 那套 QEMU binfmt 注册。
+#
+# 缓存说明：与 build-kernel 同理收 output/{debs,cache} 两棵；键前缀独立 armbian-uboot-*，
+# 哈希只覆盖 u-boot 相关输入（userpatches/u-boot/**，不含 kernel 补丁）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_ref:
+        description: "armbian/build 引用 (分支/标签, 主线是 main; master 是旧分支)"
+        required: false
+        default: "main"
+        type: string
+      boards:
+        description: "参与构建的板卡目录名 (逗号分隔, 留空 = 全部)。如 h96s, cm3588-nas"
+        required: false
+        default: ""
+        type: string
+      ignore_cache:
+        description: "禁用构件缓存, 强制从源码重编"
+        required: false
+        default: false
+        type: boolean
+      save_cache:
+        description: "把本次 output/{debs,cache} 存成新基线, 供同板卡同补丁集的下一次构建复用"
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "构建成功后把 deb 发布到 GitHub Releases (每板卡一个 tag)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  # 板卡筛选逻辑与 build-all / build-kernel 逐字一致：inputs.boards 是自由文本，
+  # 既不能原样插进 run:（脚本注入），也不能不校验就喂给 matrix。
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      boards: ${{ steps.gen.outputs.boards }}
+    steps:
+      - id: gen
+        env:
+          IN_BOARDS: ${{ inputs.boards }}
+        run: |
+          set -euo pipefail
+          ALL_LIST="aio-3288c h96s am60-sa12 neardi-lz120 neardi-lz200 cm3588-nas rock-5-itx"
+          SELECTED=""
+          if [ -z "${IN_BOARDS//[[:space:]]/}" ]; then
+            SELECTED="$ALL_LIST"
+          else
+            IFS=',' read -r -a PARTS <<< "${IN_BOARDS}" || true
+            for p in "${PARTS[@]}"; do
+              p="$(printf '%s' "$p" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+              [ -n "$p" ] || continue
+              case " ${ALL_LIST} " in
+                *" ${p} "*) SELECTED="${SELECTED} ${p}" ;;
+                *) echo "::error::未知板卡 '${p}'。可选：${ALL_LIST}"; exit 1 ;;
+              esac
+            done
+          fi
+          [ -n "${SELECTED// /}" ] || { echo "::error::筛选后没有任何板卡参与构建"; exit 1; }
+          BOARDS_JSON="$(printf '%s\n' ${SELECTED} | awk 'NF && !seen[$0]++' | jq -R . | jq -sc .)"
+          echo "boards=${BOARDS_JSON}" >> "$GITHUB_OUTPUT"
+          echo "参与构建:${SELECTED}"
+
+  build:
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write    # 发布 Release 需要
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJson(needs.matrix.outputs.boards) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clone armbian/build (${{ inputs.build_ref }})
+        env:
+          BUILD_REF: ${{ inputs.build_ref }}
+        run: |
+          set -euo pipefail
+          [ -n "${BUILD_REF}" ] || { echo "::error::build_ref 为空"; exit 1; }
+          git clone --depth=1 --branch "${BUILD_REF}" \
+            https://github.com/armbian/build armbian-build
+
+      # full 档：板级 config/ + patch/ + userpatches/ 整棵进树。u-boot 构建真正依赖的
+      # 就是 userpatches/u-boot 的补丁与 defconfig 覆盖。
+      - name: 同步板卡自定义文件
+        env:
+          IN_BOARD: ${{ matrix.board }}
+        run: bash scripts/sync-board-to-build.sh "${IN_BOARD}" armbian-build
+
+      - name: 计算 u-boot 构件缓存键
+        id: cache-key
+        env:
+          IN_BOARD: ${{ matrix.board }}
+          IN_REF: ${{ inputs.build_ref }}
+          # 哈希只覆盖 u-boot 相关输入：内核补丁不在本工作流编译，混进来会让
+          # 改内核也白白作废 u-boot 基线。
+          UB_HASH: ${{ hashFiles(format('boards/{0}/userpatches/u-boot/**', matrix.board), format('boards/{0}/config/**', matrix.board), format('boards/{0}/build.env', matrix.board)) }}
+        run: |
+          set -euo pipefail
+          REF="${IN_REF//\//_}"
+          BASE="armbian-uboot-${IN_BOARD}-${REF}-${UB_HASH}-v1"
+          SUFFIX="r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}"
+          {
+            # 与其它入口同样的两件套：key 是必然落空的占位名，靠 restore-keys 前缀匹配取最新基线。
+            echo "restore_key=${BASE}-lookup"
+            echo "restore_prefix=${BASE}-"
+            echo "save_key=${BASE}-${SUFFIX}"
+          } >> "$GITHUB_OUTPUT"
+          echo "u-boot 构件缓存基线: ${BASE}-"
+          echo "本次保存为          : ${BASE}-${SUFFIX}"
+
+      - name: 恢复历史 u-boot 构件
+        id: uboot-cache
+        if: ${{ !inputs.ignore_cache }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            armbian-build/output/debs
+            armbian-build/output/cache
+          key: ${{ steps.cache-key.outputs.restore_key }}
+          restore-keys: ${{ steps.cache-key.outputs.restore_prefix }}
+
+      - name: 组装构建参数
+        id: args
+        env:
+          IN_BOARD: ${{ matrix.board }}
+        run: |
+          set -euo pipefail
+          ENV_FILE="boards/${IN_BOARD}/build.env"
+          [ -r "${ENV_FILE}" ] || { echo "::error::缺少板卡配置 ${ENV_FILE}"; exit 1; }
+          # 统一守卫之一：先点出缺哪个键再 source（set -u 下缺键只会得到 unbound variable）。
+          bash scripts/check-build-args.sh keys "${IN_BOARD}"
+          # shellcheck disable=SC1091
+          source "${ENV_FILE}"
+          # BRANCH 进包名（linux-u-boot-${BOARD}-${BRANCH}），取 build.env 的值与镜像一致。
+          # RELEASE 不参与 uboot artifact（artifact-uboot.sh:10-15），但守卫照核、参数照传，
+          # 与其余入口保持同一套口径。
+          bash scripts/check-build-args.sh args \
+            --tree armbian-build --board "${BOARD}" --branch "${BRANCH}" --release "${RELEASE}"
+          ARGS="BOARD=${BOARD} BRANCH=${BRANCH} RELEASE=${RELEASE}"
+          {
+            echo "args=${ARGS}"
+            echo "board=${BOARD}"
+            echo "branch=${BRANCH}"
+          } >> "$GITHUB_OUTPUT"
+          echo "构建参数: ${ARGS} (目录名 ${IN_BOARD})"
+
+      - name: 编译 u-boot 并打包 deb
+        env:
+          BUILD_ARGS: ${{ steps.args.outputs.args }}
+          RK_STRICT_ARGS: ${{ inputs.ignore_cache && 'ARTIFACT_IGNORE_CACHE=yes' || '' }}
+        # u-boot 交叉编译正常 10~30 分钟；单独限时留足 ATF/crust 首次拉源码的余量，
+        # job 级 120 分钟再给核验与上传留空间。
+        timeout-minutes: 90
+        run: |
+          cd armbian-build
+          ./compile.sh \
+            ${BUILD_ARGS} \
+            EXPERT=yes \
+            SHARE_LOG=yes \
+            DOWNLOAD_MIRROR=china \
+            ${RK_STRICT_ARGS} \
+            uboot
+
+      # deb 到底产没产、包名对不对，在这里当面核掉。
+      - name: 核验 deb 产物
+        run: |
+          set -euo pipefail
+          shopt -s nullglob globstar
+          declare -A SEEN=()
+          FILES=()
+          for f in armbian-build/output/debs/*.deb armbian-build/output/debs/**/*.deb; do
+            [ -f "$f" ] || continue
+            [ -n "${SEEN[$f]:-}" ] && continue
+            SEEN[$f]=1; FILES+=("$f")
+          done
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "::error::output/debs 下没有任何 .deb"
+            echo "--- output/ 实际内容（供判断是哪儿断了）---"
+            find armbian-build/output -maxdepth 3 -type f 2>/dev/null | head -30
+            exit 1
+          fi
+          # 本工作流只编 uboot，产物里必须见着 linux-u-boot 包，否则说明构建跑偏了。
+          printf '%s\n' "${FILES[@]}" | grep -q 'linux-u-boot' \
+            || { echo "::error::没出 linux-u-boot deb，产物不完整"; exit 1; }
+          echo "=== 产出清单 ==="
+          for f in "${FILES[@]}"; do
+            printf '%-8s %s\n' "$(numfmt --to=iec "$(stat -c%s "$f")")" "$(basename "$f")"
+          done
+          echo "=== 包内元数据 ==="
+          for f in "${FILES[@]}"; do
+            echo "--- $(basename "$f")"
+            dpkg-deb -f "$f" Package Version Architecture 2>&1 | sed 's/^/    /'
+          done
+          {
+            echo "## u-boot deb 产物 — ${{ steps.args.outputs.board }}"
+            echo
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| board | \`${{ steps.args.outputs.board }}\` |"
+            echo "| BRANCH（进包名） | \`${{ steps.args.outputs.branch }}\` |"
+            echo "| armbian/build | ${{ inputs.build_ref }} |"
+            echo
+            echo '```'
+            for f in "${FILES[@]}"; do printf '%s\n' "$(basename "$f")"; done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 保存 u-boot 构件基线
+        if: ${{ success() && inputs.save_cache }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            armbian-build/output/debs
+            armbian-build/output/cache
+          key: ${{ steps.cache-key.outputs.save_key }}
+
+      - name: 上传 deb 产物
+        uses: actions/upload-artifact@v4
+        with:
+          # 名字一律用 matrix.board（目录名）：args 步骤失败时它的 outputs 是空的。
+          name: uboot-debs-${{ matrix.board }}-${{ github.run_number }}
+          path: armbian-build/output/debs/**/*.deb
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: 发布 deb 到 GitHub Releases
+        if: ${{ success() && inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOARD_NAME: ${{ steps.args.outputs.board }}
+          BRANCH_NAME: ${{ steps.args.outputs.branch }}
+          BUILD_REF: ${{ inputs.build_ref }}
+        run: |
+          set -euo pipefail
+          DATE_TAG="$(date -u +%Y%m%d)"
+          TAG="uboot-${BOARD_NAME}-${BRANCH_NAME}-${DATE_TAG}-r${GITHUB_RUN_NUMBER}"
+          shopt -s nullglob globstar
+          ASSETS=()
+          for f in armbian-build/output/debs/*.deb armbian-build/output/debs/**/*.deb; do
+            [ -f "$f" ] || continue
+            sz=$(stat -c%s "$f")
+            # GitHub Release 单文件上限 2GiB；u-boot deb 正常只有几 MiB，超了直接排除并告警。
+            if [ "$sz" -gt 2147483648 ]; then
+              echo "::warning::$(basename "$f") $(numfmt --to=iec "$sz") 超过 2GiB, 不进 Release (仅 Artifacts)"
+              continue
+            fi
+            ASSETS+=("$f")
+          done
+          [ ${#ASSETS[@]} -gt 0 ] || { echo "::error::没有可发布的 deb 文件"; exit 1; }
+
+          TABLE=""
+          for f in "${ASSETS[@]}"; do
+            VER="$(dpkg-deb -f "$f" Version 2>/dev/null || echo '?')"
+            SHA="$(sha256sum "$f" | awk '{print substr($1,1,16)}')"
+            TABLE+="| \`$(basename "$f")\` | ${VER} | ${SHA}… |"$'\n'
+          done
+
+          NOTES="## Armbian u-boot deb — ${BOARD_NAME} (${BRANCH_NAME})
+
+          | 文件 | 版本 | sha256(前16) |
+          |---|---|---|
+          ${TABLE}
+          | 项 | 值 |
+          |---|---|
+          | 板卡 | ${BOARD_NAME} |
+          | BRANCH（进包名） | ${BRANCH_NAME} |
+          | armbian/build 引用 | ${BUILD_REF} |
+          | 构建时间 (UTC) | $(date -u '+%Y-%m-%d %H:%M') |
+
+          ### 在板上升级 u-boot
+          \`\`\`bash
+          # 1. 装包：postinst 只在 FORCE_UBOOT_UPDATE=yes 时才写启动介质，
+          #    普通 dpkg -i 只把文件铺到 /usr/lib/u-boot/，不动现有引导，安全。
+          sudo dpkg -i linux-u-boot-*.deb
+
+          # 2. 先备份当前 bootloader（前 4MiB 覆盖 BL1/BL2 区域，够用）：
+          sudo dd if=/dev/mmcblk2 of=~/uboot-backup-$(date +%s).bin bs=1M count=4
+
+          # 3. 写入新 u-boot（设备名按 lsblk 实际启动盘为准，eMMC 通常是 mmcblk2，SD 卡是 mmcblk1）：
+          sudo FORCE_UBOOT_UPDATE=yes dpkg -i --reinstall linux-u-boot-*.deb
+          sync && sudo reboot
+          \`\`\`
+
+          ⚠️ 第 3 步直接改启动区，写坏就变砖——备份别删，砖了用备份 dd 回去。
+          串口控制台在的时候再操作，SSH 断了你看不见 boot 日志。
+
+          [构建日志](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+          "
+
+          # 建 release 与传资产拆开，且逐个核对补传。gh release create 带资产时任一
+          # 失败会回滚删掉整个 release；新建 release 的 id 在 uploads/API 后端还有
+          # 数十秒最终一致性窗口，紧随的并行上传会撞 404，--clobber 整批重试又因
+          # 按名查不到已存在资产报 422（build-kernel run 51901597510 实证，修复见
+          # commit 261278a）。每轮以 release 上实际的资产清单为准，缺哪个补哪个。
+          if ! gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "u-boot ${BOARD_NAME} ${BRANCH_NAME} ${DATE_TAG} #${GITHUB_RUN_NUMBER}" \
+              --notes "${NOTES}"
+          else
+            echo "Release ${TAG} 已存在 (rerun 同号), 复用"
+          fi
+          sleep 20
+          for round in 1 2 3 4 5; do
+            HAVE="$(gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+            MISSING=0
+            for f in "${ASSETS[@]}"; do
+              n="$(basename "$f")"
+              printf '%s\n' "$HAVE" | grep -Fxq "$n" && continue
+              gh release upload "${TAG}" "$f" --repo "$GITHUB_REPOSITORY" --clobber \
+                || echo "::warning::第 ${round} 轮补传 ${n} 未成功, 下一轮再试"
+              MISSING=1
+            done
+            [ "${MISSING}" = "0" ] && break
+            sleep 20
+          done
+          # 终验：以 release 上的资产清单为准，缺一个就报失败，绝不静默出半个 release。
+          HAVE="$(gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for f in "${ASSETS[@]}"; do
+            n="$(basename "$f")"
+            printf '%s\n' "$HAVE" | grep -Fxq "$n" \
+              || { echo "::error::Release ${TAG} 缺少资产 ${n}"; exit 1; }
+          done
+          echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+      - name: 上传构建日志 (失败时)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uboot-build-log-${{ matrix.board }}-${{ github.run_number }}
+          path: armbian-build/output/logs/**
+          retention-days: 90
