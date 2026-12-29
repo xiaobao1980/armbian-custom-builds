@@ -26,10 +26,12 @@ GH_REPO="${GH_REPO:-}"
 
 # tag 清单：noble / resolute 各一条有效链；trixie 走修订号链（-1 从未发布，留着只为兼容历史）。
 # 新链由 .github/workflows/build-rkmpp-stack.yml 产出（arm64 runner + 目标发行版容器）。
+# 支持 "tag@owner/repo" 语法指定包所在仓库（缺省 GH_REPO）：resolute 自 2026.10.25-3 起
+# 改在 rkmpp-deb-scaffold 仓发布，且拆成 rkmpp-stack（栈）+ mpv-rkmpp（mpv 主程）两包。
 case "${RELEASE}" in
 	noble)    TAGS="rkmpp-stack-v0.41.0-noble-arm64" ;;
 	trixie)   TAGS="rkmpp-stack-v0.41.0-2 rkmpp-stack-v0.41.0-1" ;;
-	resolute) TAGS="rkmpp-stack-v0.41.0-resolute-arm64" ;;
+	resolute) TAGS="v2026.10.25-3@xiaobao1980/rkmpp-deb-scaffold rkmpp-stack-v0.41.0-resolute-arm64" ;;
 	*)
 		echo "::notice::RELEASE=${RELEASE:-<空>} 没有对应的预编译包（noble/trixie/resolute 出过），rkmpp-mpv 将走源码编译；bookworm/jammy 的可行性见 README 的硬解组合矩阵"
 		exit 0
@@ -47,15 +49,21 @@ fi
 
 mkdir -p "${DEST_DIR}"
 OK=0
-for TAG in ${TAGS}; do
-	if gh release download "${TAG}" --repo "${GH_REPO}" \
+for ENTRY in ${TAGS}; do
+	TAG="${ENTRY%@*}"
+	REPO="${ENTRY#*@}"
+	[ "${REPO}" = "${TAG}" ] && REPO="${GH_REPO}"
+	# 主包 rkmpp-stack 拉到即算命中；拆包链再补拉 mpv-rkmpp（老 tag 无此包，失败忽略）
+	if gh release download "${TAG}" --repo "${REPO}" \
 		--pattern 'rkmpp-stack_*_arm64.deb' --dir "${DEST_DIR}"; then
-		echo "预编译包已就位（${TAG} / RELEASE=${RELEASE}）:"
+		gh release download "${TAG}" --repo "${REPO}" \
+			--pattern 'mpv-rkmpp_*_arm64.deb' --dir "${DEST_DIR}" 2>/dev/null || true
+		echo "预编译包已就位（${REPO}/${TAG} / RELEASE=${RELEASE}）:"
 		ls -lh "${DEST_DIR}"
 		OK=1
 		break
 	fi
-	echo "::notice::${TAG} 不可用，尝试下一个 tag"
+	echo "::notice::${REPO}/${TAG} 不可用，尝试下一个 tag"
 done
 
 if [ "${OK}" != "1" ]; then

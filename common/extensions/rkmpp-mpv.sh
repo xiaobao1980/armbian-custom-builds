@@ -28,11 +28,13 @@
 #    assets/rkmpp-mpv/mpp.patch                  —— rkmpp 后端补丁
 #    assets/rkmpp-mpv/verify-rkmpp-image.sh      —— 烧卡后一键校验脚本
 #    assets/rkmpp-mpv/mkdeb-rkmpp-stack.sh       —— deb 打包器（跨发行版/跨架构重编用）
-#    assets/rkmpp-mpv/prebuilt/*.deb             —— 预编译栈（CI 用，非必需）
+#    assets/rkmpp-mpv/prebuilt/*.deb             —— 预编译栈（CI 用，非必需）；
+#       resolute 新链为两包：rkmpp-stack_*（栈）+ mpv-rkmpp_*（mpv 主程，Depends 锁同版本）
 #
 #  两条安装路径（v3.5）：
 #    A. 预编译 deb（默认）: CI 6h 上限装不下 qemu 源码编译，秒级安装 + apt 自动补运行库。
-#       由 workflow 用 `gh release download` 放到 assets/prebuilt/ 下。
+#       由 workflow 用 `gh release download` 放到 assets/prebuilt/ 下（resolute 链在
+#       rkmpp-deb-scaffold 仓发布）。
 #       **仅当包的 build-info 与目标 ARCH/发行版一致才使用**（跨发行版/跨架构必须重编，
 #       不符即自动转 B，避免在 noble/bookworm 上装 trixie 包导致依赖爆炸）。
 #    B. 源码编译（回退）: RKMPP_MPV_PREBUILT=no，或 deb 缺失/校验失败/发行版架构不符时触发。
@@ -332,22 +334,30 @@ function post_install_kernel_debs__rkmpp_mpv() {
 	#   ls 退 2，pipefail 把非零传给命令替换，赋值语句于是失败 → **整场构建直接中止**，
 	#   而不是「没包可装 → 回退源码编译」。find 无匹配仍退 0，天然安全且顺序确定。
 	local PREBUILT_DIR="${ASSET_DIR}/prebuilt"
-	local DEB="" PREBUILT_OK=0
+	local DEB="" DEB2="" PREBUILT_OK=0
 	DEB="$(find "${PREBUILT_DIR}" -maxdepth 1 -type f -name "rkmpp-stack_*_${ARCH:-arm64}.deb" 2>/dev/null | LC_ALL=C sort | head -1 || true)"
+	# scaffold 新链（2026.10.25-3 起）把 mpv 主程拆成独立包 mpv-rkmpp（Depends 锁同版本
+	# rkmpp-stack）；老链单包含 mpv，无此文件。同架构才认。
+	DEB2="$(find "${PREBUILT_DIR}" -maxdepth 1 -type f -name "mpv-rkmpp_*_${ARCH:-arm64}.deb" 2>/dev/null | LC_ALL=C sort | tail -1 || true)"
+	if [[ -n "${DEB2}" ]] && [[ "$(dpkg-deb -f "${DEB2}" Architecture 2>/dev/null || echo unknown)" != "${ARCH:-arm64}" ]]; then
+		DEB2=""
+	fi
 
 	# ---- 2.5a 发行版/架构守卫：预编译包只对「编译它的发行版+架构」有效 ----
 	# rkmpp-stack.deb 的 Depends 由 dpkg-shlibdeps 从编译机 SONAME 算出，二进制也
 	# 由编译机 glibc 链接。换发行版（trixie→noble/bookworm/deepin）或换架构都不能复用，
 	# 必须在本机重编。包里 /usr/local/share/rkmpp-stack/build-info 记录了构建时的
-	# ARCH / DISTRO_CODENAME；旧包（无该文件）按 trixie 处理（它就是在 trixie 上编的）。
+	# ARCH / DISTRO_CODENAME；scaffold 仓新链（2026.10.25-3 起）同一位置写的是 DISTRO=，
+	# 两个键名都认；旧包（无该文件）按 trixie 处理（它就是在 trixie 上编的）。
 	if [[ -n "${DEB}" ]]; then
-		local _deb_arch _deb_distro _tgt_arch _tgt_distro
+		local _deb_arch _deb_distro _tgt_arch _tgt_distro _bi
 		_tgt_arch="${ARCH:-arm64}"
 		_tgt_distro="${RELEASE:-unknown}"
 		_deb_arch="$(dpkg-deb -f "${DEB}" Architecture 2>/dev/null || echo unknown)"
-		_deb_distro="$(dpkg-deb --fsys-tarfile "${DEB}" 2>/dev/null \
-			| tar -xO ./usr/local/share/rkmpp-stack/build-info 2>/dev/null \
-			| sed -n 's/^DISTRO_CODENAME=//p' | head -1)"
+		_bi="$(dpkg-deb --fsys-tarfile "${DEB}" 2>/dev/null \
+			| tar -xO ./usr/local/share/rkmpp-stack/build-info 2>/dev/null || true)"
+		_deb_distro="$(printf '%s\n' "${_bi}" | sed -n 's/^DISTRO_CODENAME=//p' | head -1)"
+		[[ -n "${_deb_distro}" ]] || _deb_distro="$(printf '%s\n' "${_bi}" | sed -n 's/^DISTRO=//p' | head -1)"
 		[[ -n "${_deb_distro}" ]] || _deb_distro="trixie"
 		if [[ "${_deb_arch}" != "${_tgt_arch}" || "${_deb_distro}" != "${_tgt_distro}" ]]; then
 			display_alert "预编译包为 ${_deb_arch}/${_deb_distro}，目标为 ${_tgt_arch}/${_tgt_distro}：跨发行版/跨架构必须重编，转为源码编译" "${EXTENSION}" "warn"
@@ -356,11 +366,16 @@ function post_install_kernel_debs__rkmpp_mpv() {
 	fi
 
 	if [[ -n "${DEB}" && "${RKMPP_MPV_PREBUILT:-yes}" == "yes" ]]; then
-		display_alert "Installing prebuilt rkmpp-stack deb: $(basename "${DEB}")" "${EXTENSION}" "info"
+		display_alert "Installing prebuilt rkmpp-stack deb: $(basename "${DEB}")$( [[ -n "${DEB2}" ]] && echo " + $(basename "${DEB2}")" )" "${EXTENSION}" "info"
 		_rkmpp_mpv__ensure_mpp_ppa
 		cp "${DEB}" "${SDCARD}/root/rkmpp-src/"
+		local _prebuilt_pkgs="/root/rkmpp-src/$(basename "${DEB}")"
+		if [[ -n "${DEB2}" ]]; then
+			cp "${DEB2}" "${SDCARD}/root/rkmpp-src/"
+			_prebuilt_pkgs="${_prebuilt_pkgs} /root/rkmpp-src/$(basename "${DEB2}")"
+		fi
 		if chroot_sdcard "apt-get update -qq" &&
-			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /root/rkmpp-src/$(basename "${DEB}")"; then
+			chroot_sdcard "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${_prebuilt_pkgs}"; then
 			local _hwdec _dec
 			_hwdec="$(chroot_sdcard "bash -c 'mpv --hwdec=help 2>/dev/null | grep -c rkmpp'" || echo 0)"
 			_dec="$(chroot_sdcard "bash -c '/usr/local/bin/ffmpeg -decoders 2>/dev/null | grep -c _rkmpp'" || echo 0)"
