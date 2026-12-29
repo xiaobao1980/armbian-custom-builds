@@ -25,8 +25,12 @@ IMAGE_PARTITION_TABLE="gpt"
 BOARD_MAINTAINER=""
 
 
-# AIC8800D80 SDIO WiFi：vendor 内核已内置驱动(CONFIG_AIC8800_WLAN_SUPPORT=m)，
-# 固件由 armbian-firmware 提供(firmware/aic8800/SDIO/aic8800D80)，无需 DKMS。
+# AIC8800D80 SDIO WiFi：板上实测 Armbian rk35xx-vendor 内核 config 里只有
+# bcmdhd-PCIE，没有 CONFIG_AIC8800_WLAN_SUPPORT，驱不动本板 AIC 芯片 ——
+# WiFi 驱动必须靠上游扩展 radxa-aic8800（DKMS，见 extensions/radxa-aic8800.sh），
+# build.env 与各官方入口的 ENABLE_EXTENSIONS 都要带上它。本变量就是喂给该扩展
+# 选 aic8800-sdio-dkms 包的；BT 走 UART（combo 芯片固件由 WiFi 驱动加载），
+# 自启 service 见 h96-m9-configure overlay 与下面的 enable_bluetooth hook。
 AIC8800_TYPE="sdio"
 BT_UART="/dev/ttyS4"
 
@@ -145,9 +149,15 @@ function post_family_tweaks__h96_max_m9_disable_suspend() {
 # 注意：同时创建手动 wants 符号链接做兜底——即使 chroot systemctl 不可用
 # 或本钩子先于 overlay 复制执行，dangling symlink 在文件就位后依然生效。
 function post_family_tweaks__h96_m9_enable_bluetooth() {
-	# 与 deploy_config_files 同进同退：service 文件是那个 overlay 提供的，
-	# 只跳 enable 会在 multi-user.target.wants 里留一个 dangling 链接。
-	rk_official_skip "板载蓝牙（AIC8800D80, ttyS4）开机自启" && return 0
+	# 蓝牙自启按【板载硬件使能】口径处理，官方档不再整条跳过：
+	# WiFi 靠 radxa-aic8800 扩展补上后，BT 固件由 WiFi 驱动加载、hciattach 由
+	# service 拉起，缺这条 service 蓝牙照样不可用。文件就位由 deploy_config_files
+	# 的官方档分支（只铺蓝牙两件套）保证；若 service 文件不在（overlay 缺失等），
+	# 这里按文件核跳过，避免在 multi-user.target.wants 里留 dangling 链接。
+	if [[ ! -f "$SDCARD/etc/systemd/system/h96-m9-bluetooth.service" ]]; then
+		display_alert "$BOARD" "h96-m9-bluetooth.service not deployed — skipping enable" "wrn"
+		return 0
+	fi
 	display_alert "$BOARD" "Enabling on-board Bluetooth service (ttyS4)" "info"
 
 	if [[ -x "$SDCARD/bin/systemctl" ]]; then
@@ -203,8 +213,23 @@ function post_family_tweaks__h96_m9_cma_reserve() {
 # 同名 hook 按后缀名排序执行（extensions.sh），本 hook 排在
 # disable_suspend / enable_bluetooth / install_dtbs / naming_audios / xorg_panfrost 之前。
 function post_family_tweaks__h96_m9_deploy_config_files() {
-	# 本板音频/蓝牙/友好名的文件都从这里进镜像，enable_bluetooth 依赖它，两条一起跳。
-	rk_official_skip "userpatches/h96-m9-configure 整目录进 rootfs" && return 0
+	# 本板音频/蓝牙/友好名的文件都从这里进镜像。
+	# 官方档例外：蓝牙两件套（h96-m9-bluetooth.service + h96-m9-bluetooth.sh）属于
+	# 板载硬件使能前提 —— radxa-aic8800 扩展补上 WiFi 驱动后，BT 固件由驱动加载、
+	# hciattach 由这条 service 拉起，缺它蓝牙照样不可用。同步脚本的 official 白名单
+	# 只放行这两个文件进构建树，本分支也只部署这两个；音频/VPU/rc.local/wireplumber
+	# 等软件定制照常不进镜像。enable_bluetooth 官方档不跳过，依赖本分支铺好的文件。
+	if rk_official_skip "userpatches/h96-m9-configure 整目录进 rootfs（保留蓝牙两件套）"; then
+		local conf="${SRC}/userpatches/h96-m9-configure"
+		local f
+		for f in etc/systemd/system/h96-m9-bluetooth.service usr/local/bin/h96-m9-bluetooth.sh; do
+			[[ -f "$conf/$f" ]] || continue
+			mkdir -p "$SDCARD/$(dirname "$f")"
+			cp -a "$conf/$f" "$SDCARD/$f"
+		done
+		chmod 755 "$SDCARD/usr/local/bin/h96-m9-bluetooth.sh" 2>/dev/null || true
+		return 0
+	fi
 	display_alert "$BOARD" "Deploying userpatches/h96-m9-configure into rootfs" "info"
 
 	local conf="${SRC}/userpatches/h96-m9-configure"

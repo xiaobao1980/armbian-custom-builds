@@ -246,7 +246,9 @@ jobs:
           IN_BOARD: ${{ inputs.board }}
         run: bash scripts/sync-board-to-build.sh "${IN_BOARD}" armbian-build official
 
-      - name: "核对注入范围 (扩展树只应有中国化两件套 + 非桌面两件套, 后者按需启用)"
+      - name: "核对注入范围 (扩展树只应有中国化两件套 + 非桌面两件套; h96s 另放行蓝牙两件套)"
+        env:
+          IN_BOARD: ${{ inputs.board }}
         run: |
           set -euo pipefail
           cd armbian-build/userpatches/extensions
@@ -270,6 +272,20 @@ jobs:
             fi
           done
           echo "软件定制残留核对通过: 无 overlay / 无 customize-image.sh"
+          # 蓝牙两件套例外精确核（口径见 sync-board-to-build.sh official 分支与
+          # h96-m9.csc 的 deploy hook）：h96s 必须恰好这两个文件，别的板卡不许出现。
+          if [ "${IN_BOARD}" = "h96s" ]; then
+            want_bt="userpatches/h96-m9-configure/etc/systemd/system/h96-m9-bluetooth.service,userpatches/h96-m9-configure/usr/local/bin/h96-m9-bluetooth.sh"
+            got_bt="$(find userpatches/h96-m9-configure -type f 2>/dev/null | LC_ALL=C sort | paste -sd, -)"
+            if [ "${got_bt}" != "${want_bt}" ]; then
+              echo "::error::官方档 h96-m9-configure 应只含蓝牙两件套: 实际 '${got_bt}' / 应为 ${want_bt}"
+              exit 1
+            fi
+            echo "蓝牙两件套核对通过: ${got_bt}"
+          elif [ -d userpatches/h96-m9-configure ]; then
+            echo "::error::非 h96s 板卡的官方档出现了 userpatches/h96-m9-configure"
+            exit 1
+          fi
 
       - name: 计算构件缓存键 (kernel/u-boot 与 rootfs 分离)
         id: cache-key
@@ -283,7 +299,7 @@ jobs:
           IN_REF: ${{ inputs.build_ref }}
           IN_TAG: ${{ inputs.cache_tag }}
           KU_HASH: ${{ hashFiles(format('boards/{0}/config/**', inputs.board), format('boards/{0}/patch/**', inputs.board), format('boards/{0}/userpatches/kernel/**', inputs.board), format('boards/{0}/userpatches/u-boot/**', inputs.board)) }}
-          ROOTFS_HASH: ${{ hashFiles('common/extensions/cn-timezone.sh', 'common/extensions/ntp-boot-sync.sh', 'common/extensions/usb-automount.sh', 'common/extensions/audio-friendly-names.sh', 'scripts/**') }}
+          ROOTFS_HASH: ${{ hashFiles('common/extensions/cn-timezone.sh', 'common/extensions/ntp-boot-sync.sh', 'common/extensions/usb-automount.sh', 'common/extensions/audio-friendly-names.sh', format('boards/{0}/userpatches/h96-m9-configure/etc/systemd/system/h96-m9-bluetooth.service', inputs.board), format('boards/{0}/userpatches/h96-m9-configure/usr/local/bin/h96-m9-bluetooth.sh', inputs.board), 'scripts/**') }}
         run: |
           set -euo pipefail
           [[ "${IN_TAG}" =~ ^[0-9]+$ || -z "${IN_TAG}" ]] \
@@ -482,6 +498,14 @@ jobs:
           if [ "${BUILD_DESKTOP}" != "yes" ] && [ "${IN_NDT}" = "true" ]; then
             OFFICIAL_EXT="${OFFICIAL_EXT},usb-automount,audio-friendly-names"
           fi
+          # 板载硬件使能例外（非软件定制）：h96s 板载 WiFi 是 AIC8800D80 combo 芯片，
+          # Armbian rk35xx-vendor 内核 config 只有 bcmdhd-PCIE、驱不动 AIC（板上实测），
+          # 必须带上游扩展 radxa-aic8800（DKMS 补驱动，AIC8800_TYPE=sdio 由 h96-m9.csc 供给）；
+          # 蓝牙两件套 service/脚本由 sync 的 official 白名单放行、h96-m9.csc 官方档分支部署。
+          # 不带这条，官方档镜像有网卡名但没有 WiFi —— 属启动可用性前提，不算混入定制。
+          case "${IN_BOARD}" in
+            h96s) OFFICIAL_EXT="${OFFICIAL_EXT},radxa-aic8800" ;;
+          esac
           ARGS="${ARGS} ENABLE_EXTENSIONS=${OFFICIAL_EXT}"
           echo "extensions=${OFFICIAL_EXT}" >> "$GITHUB_OUTPUT"
 
@@ -493,6 +517,9 @@ jobs:
           # declare -g 进环境（:146），所以这些 hook 能直接读到本变量。
           # 约定：硬件启动前提（装 DTB/overlay、u-boot 选择与补丁）不看本变量、照常执行；
           #       软件定制类 hook 见 RK_OFFICIAL=yes 就跳过并打一行日志。
+          #       软件定制里唯一按「板载硬件使能」例外放行的是 h96s 蓝牙两件套：
+          #       radxa-aic8800 补上 WiFi 驱动后 BT 固件才加载得起来，缺自启 service
+          #       蓝牙依旧不可用（见上面第 5 段与 sync-board-to-build.sh official 分支）。
           # 另外四条入口不传本变量 → 行为与以前完全一致。
           ARGS="${ARGS} RK_OFFICIAL=yes"
 

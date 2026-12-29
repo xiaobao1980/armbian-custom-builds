@@ -8,7 +8,8 @@
 #   profile=official 官方档：只同步【板级硬件定义】(config/ + patch/ + userpatches/kernel/
 #                    + userpatches/u-boot/) 与白名单里的四个公共扩展（中国化两件套 +
 #                    非桌面两件套，后者由 workflow 决定是否启用）；
-#                    overlay / customize-image.sh / 板级扩展 / build.env 一律不进树。
+#                    overlay / customize-image.sh / 板级扩展 / build.env 一律不进树
+#                    （唯一例外：h96s 蓝牙两件套，属板载硬件使能前提，见 official 分支）。
 #                    给 build-official.yml 用 —— 那里的目标是「除时区/校时/中国源之外
 #                    与官方 armbian 无差异」，而板级 DTS/内核补丁是这块板能否启动的前提，
 #                    属于硬件定义而非软件定制，故保留。
@@ -120,6 +121,24 @@ if [[ "${PROFILE}" == "official" ]]; then
     done
     [[ "${local_skipped}" == "yes" ]] || echo "  (本板没有需要跳过的软件定制)"
     [[ -f "${SRC}/build.env" ]] && echo "  skip  build.env (official 档不读板级 BRANCH/RELEASE/扩展默认值)"
+
+    # 板载硬件使能例外：h96s (RK3576) 的蓝牙两件套是板上蓝牙可用的前提 —— WiFi 驱动
+    # 由上游扩展 radxa-aic8800 补（workflow 在 ENABLE_EXTENSIONS 里带），但 combo 芯片
+    # 的 BT hciattach 自启依赖本 overlay 的 service/脚本。只放行这两个文件；
+    # h96-m9-configure 的其余物料（audio-fix、vpu、rc.local、wireplumber）不进树。
+    # 消费方口径见 boards/h96s/config/boards/h96-m9.csc 的
+    # post_family_tweaks__h96_m9_deploy_config_files / enable_bluetooth 官方档分支。
+    if [[ "${BOARD}" == "h96s" && -d "${SRC}/userpatches/h96-m9-configure" ]]; then
+        for bt_file in etc/systemd/system/h96-m9-bluetooth.service usr/local/bin/h96-m9-bluetooth.sh; do
+            [[ -f "${SRC}/userpatches/h96-m9-configure/${bt_file}" ]] \
+                || { echo "ERROR: h96s 蓝牙两件套缺少 ${bt_file}" >&2; exit 1; }
+            mkdir -p "${BUILD}/userpatches/h96-m9-configure/$(dirname "${bt_file}")"
+            cp -a "${SRC}/userpatches/h96-m9-configure/${bt_file}" \
+                  "${BUILD}/userpatches/h96-m9-configure/${bt_file}"
+            echo "  synced userpatches/h96-m9-configure/${bt_file} (硬件使能例外)"
+        done
+        purge_macos_metadata "${BUILD}/userpatches/h96-m9-configure"
+    fi
 
     mkdir -p "${BUILD}/userpatches/extensions"
     for name in "${OFFICIAL_EXTENSIONS[@]}"; do

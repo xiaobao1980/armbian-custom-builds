@@ -87,7 +87,7 @@ Actions 页面七个入口：
 1. **Build Armbian Image (单板)** — 下拉式参数（参照 ophub/amlogic-s9xxx-armbian 的交互），跑完在 Artifacts 下载 `*.img.xz`（保留 90 天）。
 2. **Build All Boards (矩阵)** — 全部已登记板卡并行矩阵构建（名单是 `build-all.yml` 里的 `ALL_LIST`，与 `boards/` 目录一一对应），可用 `boards` 输入筛选（如 `h96s,am60-sa12`）。该输入是自由文本，因此 matrix job 会拆逗号、去空格后**比对板卡白名单**：出现未知板卡名直接失败，不会带着它去拼 `boards/<x>/build.env` 路径。
 3. **Build Armbian Image (X11 定制版)** / 4. **(Wayland 定制版)** — 固定策略的开箱即用路线，详见下一节「定制版工作流」。
-5. **Build Armbian Official (最小定制)** — 官方档：只加中国时区 + 开机校时 + 中国源，其余按官方默认；非桌面向默认再带 USB 自动挂载 + `audio-switch`（`non_desktop_tools` 可关），见「定制版工作流」表末行。
+5. **Build Armbian Official (最小定制)** — 官方档：只加中国时区 + 开机校时 + 中国源，其余按官方默认；非桌面向默认再带 USB 自动挂载 + `audio-switch`（`non_desktop_tools` 可关）；h96s 另有「板载硬件使能例外」——上游扩展 `radxa-aic8800` 补 WiFi 驱动 + 蓝牙自启两件套进镜像，详见「定制版工作流」表末行与其下的 🏛️ 说明。
 6. **Build Kernel .deb (板卡 / 内核分支可选)** — 只编内核出 `.deb`，不做 rootfs、不出镜像（上游 `compile.sh kernel` 走 artifact 捷径）。板卡按 `boards` 输入筛选（白名单同 `build-all`），内核分支可选 `auto`（用各板 build.env 的 `BRANCH`）/ `vendor` / `edge` / `current`，另有 `dtb-only` 模式只重编 dtbs 出 `linux-dtb` 包。产物走 Artifacts，`publish_release` 可发 Release，板子上 `dpkg -i linux-image-*.deb linux-dtb-*.deb` 即可升内核、免重刷镜像。
 7. **Build u-boot .deb (板卡可选)** — 只编 u-boot 出 `linux-u-boot-<BOARD>-<BRANCH>` 的 `.deb`（上游 `compile.sh uboot`，含 ATF/crust 依赖链），改 `userpatches/u-boot` 补丁或 BOOTCONFIG 后不必跑整条镜像线。BRANCH 固定取 build.env（进包名，与镜像一致）；RELEASE 不参与 uboot artifact 的版本哈希。板端升级：普通 `dpkg -i` 只铺文件不动引导，真正写启动区要 `FORCE_UBOOT_UPDATE=yes dpkg -i --reinstall`（postinst 门控），Release Notes 里带备份与变砖警告。
 
@@ -135,7 +135,7 @@ Actions 页面七个入口：
 | **Build Armbian Image (Wayland 定制版)** | `build-wayland.yml` | 桌面强制 Wayland（gnome/kde-plasma/budgie）+ `chromium-rkmpp`（rockchip-multimedia PPA + pin1002，出厂即 +rkmpp 版）+ gdm3 `WaylandEnable=true`；**同时启用 `rkmpp-mpv`**，但经 `.rkmpp-mpv.env` 声明 `RKMPP_MPV_SESSION=wayland`，扩展据此不写 `WaylandEnable=false` | h96s / noble 这类 Wayland 板 |
 | **Build Kernel .deb** | `build-kernel.yml` | 只编内核（`compile.sh kernel` / `kernel-dtb`，artifact 捷径不进 rootfs），产 `linux-image` / `linux-dtb` / `linux-libc-dev` deb 落 `output/debs`。板卡白名单筛选逻辑与 build-all 逐字一致；`kernel_branch=auto` 取各板 `build.env` 的 `BRANCH`，强填不在该板 `KERNEL_TARGET` 里的分支会被 `check-build-args.sh` 中文报错拦下。缓存键只哈希内核相关输入（`userpatches/kernel/**` + `config/**` + `build.env`，不含 u-boot），前缀独立 `armbian-kernel-*` 不与 build-all 互顶。**不产 linux-headers 属正常**：需要家族置 `KERNEL_HAS_WORKING_HEADERS=yes`，rk35xx / rockchip-rk3588 / rockchip64 / rockchip 都没写 | 板上直接 `dpkg -i` 升内核；验证内核补丁 / defconfig 改动 |
 | **Build u-boot .deb** | `build-uboot.yml` | 只编 u-boot（`compile.sh uboot`，artifact 输入仅 BOARD/BRANCH/BOOT*，不含 RELEASE），产 `linux-u-boot-<BOARD>-<BRANCH>` deb。板卡白名单筛选同 build-all；BRANCH 固定取 build.env（进包名）；缓存键哈希 `userpatches/u-boot/**` + `config/**` + `build.env`（不含内核补丁），上游版本哈希本身已含补丁目录与 git SHA。核验强制见着 `linux-u-boot` 包 | 改 u-boot 补丁 / BOOTCONFIG / ATF 后板上单独重刷引导 |
-| **Build Armbian Official (最小定制)** | `build-official.yml` | 只做三件事：中国时区 + 每次开机强制 NTP 校时 + `DOWNLOAD_MIRROR=china`。选**系统类型（桌面 / 非桌面）**，其余全按官方默认：BRANCH/RELEASE 选 `default` 时由工作流解析成具体值再传（`default` 内核 = 板卡 `KERNEL_TARGET` 首项，`default` 发行版 = `trixie`；上游在 CI 里**没有**留空回落，空值会去弹交互菜单而直接 `exit 43`）、不建用户、不设口令、不配自动登录、不注入 overlay / `customize-image.sh` / 板级扩展 / 中文桌面 / 播放器硬解栈 / DTB 过滤，也**不读 `build.env`**。非桌面向默认多带 `usb-automount` + `audio-friendly-names` 两条**可用性**扩展（`non_desktop_tools` 开关，关掉后只剩中国化三件套，存储/音频全部交给官方默认行为） | 与官方下载站对表、排查「是不是我们的定制惹的」时的对照组 |
+| **Build Armbian Official (最小定制)** | `build-official.yml` | 只做三件事：中国时区 + 每次开机强制 NTP 校时 + `DOWNLOAD_MIRROR=china`。选**系统类型（桌面 / 非桌面）**，其余全按官方默认：BRANCH/RELEASE 选 `default` 时由工作流解析成具体值再传（`default` 内核 = 板卡 `KERNEL_TARGET` 首项，`default` 发行版 = `trixie`；上游在 CI 里**没有**留空回落，空值会去弹交互菜单而直接 `exit 43`）、不建用户、不设口令、不配自动登录、不注入 overlay / `customize-image.sh` / 板级扩展 / 中文桌面 / 播放器硬解栈 / DTB 过滤，也**不读 `build.env`**。非桌面向默认多带 `usb-automount` + `audio-friendly-names` 两条**可用性**扩展（`non_desktop_tools` 开关，关掉后只剩中国化三件套，存储/音频全部交给官方默认行为）。唯一例外是 h96s 的**板载硬件使能**：上游扩展 `radxa-aic8800`（DKMS 补 AIC8800D80 WiFi 驱动）+ overlay 里的蓝牙自启两件套照常进镜像，否则官方档出不了能用的 WiFi/蓝牙 | 与官方下载站对表、排查「是不是我们的定制惹的」时的对照组 |
 
 > 🏛️ **官方档（`build-official.yml`）的两点说明**：
 > ① 它**仍然同步板级硬件定义**（`config/` + `patch/` + `userpatches/kernel/` + `userpatches/u-boot/`）——
@@ -145,7 +145,10 @@ Actions 页面七个入口：
 > （`cn-timezone.sh` / `ntp-boot-sync.sh` / `usb-automount.sh` / `audio-friendly-names.sh`），
 > 实际启用哪几条由 `ENABLE_EXTENSIONS` 决定（**未启用的扩展文件是惰性的**：框架只 source 进命名空间，
 > hook 不会被 call，也不进镜像 —— 与另外四条入口「整棵 `common/extensions/` 拷进树」同一套语义），
-> 且没有 overlay/customize-image.sh。
+> 且没有 overlay/customize-image.sh —— 唯一放行的是 h96s 的蓝牙两件套
+> （`userpatches/h96-m9-configure/etc/systemd/system/h96-m9-bluetooth.service` +
+> `usr/local/bin/h96-m9-bluetooth.sh`，sync official 白名单精确核对；WiFi 驱动本体
+> 靠上游扩展 `radxa-aic8800`，由 args 步骤按板卡追加进 `ENABLE_EXTENSIONS`）。
 > ② 因为不建用户也不设口令，**首启是官方 armbian 设置向导**（root 空口令进向导建用户），与官方镜像一致；
 > 要口令/自动登录请走标准版。Release tag 带 `-official-` 段，避免与同板同日的标准版互相覆盖。
 
@@ -431,8 +434,9 @@ sudo ./compile.sh \
   - **硬件启动前提 → 不跳过**：装 DTB/overlay、u-boot 选择与补丁、`serialcon=`/`cma=`/`drm.edid_firmware=` 这类缺了就无串口输出或黑屏的启动参数、板载无线的固件与 `modules-load`。跳了产物直接变砖，不是「贴近官方」。（h96s 的 `install_dtbs`/`cma_reserve`/`xorg_panfrost`、am60 的 `bootenv`/`deploy_overlay`、cm3588 的 `serial_console`、lz200 的 `wireless`）
   - **只写日志的构建期自检 → 不跳过**：`rtl8125_check`、`fan_check`、`wireless_check`。不改镜像内容，留着对拍时更有用。
   - **上游正文自带的 hook → 不跳过**：官方下载站那份镜像也跑过它们（cm3588 的 `udev_naming_audios`/`udev_naming_network_interfaces`、rock-5-itx 的 `naming_audios`）。跳了反而与官方产物对拍不上。
-  - **本仓新增的软件定制 → 跳过**：journald 持久化、声卡/网卡 udev 改名、禁用休眠、硬解软件栈、双屏显示布局、首启 hold 内核、CAN 静默、蓝牙开机自启/attach。官方档因此**真正只剩中国化三件套**（时区 + 开机 NTP + U 盘挂载/`audio-switch`），与 armbian.com 的默认行为可比。
-  ⚠️ 成组的 hook 要**同进同退**：h96s 的 `enable_bluetooth` 依赖 `deploy_config_files` 那个 overlay 目录，只跳 enable 会在 `multi-user.target.wants` 里留一枚 dangling 链接。`rock-5-itx.conf` / `aio-3288c` 没有本仓软件定制 hook，故不带 helper（避免死代码）。
+  - **本仓新增的软件定制 → 跳过**：journald 持久化、声卡/网卡 udev 改名、禁用休眠、硬解软件栈、双屏显示布局、首启 hold 内核、CAN 静默、音频路由/VPU 栈。官方档因此**真正只剩中国化三件套**（时区 + 开机 NTP + U 盘挂载/`audio-switch`），与 armbian.com 的默认行为可比。
+  - **板载硬件使能例外（软件定制壳里的硬件前提）→ 不跳过**：h96s 蓝牙自启。板载 WiFi 是 AIC8800D80 combo 芯片，Armbian rk35xx-vendor 内核 config 只有 bcmdhd-PCIE、驱不动 AIC（板上实测），官方档 args 步骤按板卡追加**上游**扩展 `radxa-aic8800`（DKMS 补驱动，非本仓定制）；BT 固件由 WiFi 驱动加载、hciattach 靠 overlay 的 `h96-m9-bluetooth.{service,sh}` 拉起，故 sync official 白名单只放行这两枚文件，`deploy_config_files` 的官方档分支只铺这两枚，`enable_bluetooth` 改按「service 文件在不在」判定、不再首行跳。缺这套官方档就没有可用的 WiFi/蓝牙 —— 属可用性前提，不算混入定制。
+  ⚠️ 成组的 hook 要**同进同退**：上面那条例外就是成组开的（sync 白名单 ↔ deploy 铺文件 ↔ enable 按文件核），只跳/只留其中一环会在 `multi-user.target.wants` 里留一枚 dangling 链接。`rock-5-itx.conf` / `aio-3288c` 没有本仓软件定制 hook，故不带 helper（避免死代码）。
 - **无桌面镜像 HDMI 有没有画面，判定项是【内核分支】，不是构建档位**（2026-11-29 两条路线各自实测得出，此前误判过一次）：上游 `config/bootenv/rk35xx.txt` 是 `verbosity=1 / bootlogo=false / console=both / extraargs=cma=256M`，`config/bootscripts/boot-rk35xx.cmd:34-35` 据此拼出 `console=tty1 console=${serialcon},1500000` —— **两条分支的 cmdline 都挂 tty1**，bootenv 层面没有差异，差异全在内核里。
   - `BRANCH=vendor`（BSP）：`config/kernel/linux-rk35xx-vendor.config:1909` 是 `CONFIG_DRM_ROCKCHIP=`**`y`**（内建）、`:2042` `CONFIG_FRAMEBUFFER_CONSOLE=y`，且 BSP 独有的 `drivers/gpu/drm/rockchip/rockchip_drm_logo.c` 在 `Makefile:7` 无条件编译。内核一 probe 就按 `display_subsystem` 把 HDMI 模式设好、fbcon 立刻绑上，`console=tty1` 于是真有东西可画 → **server 档也出画面**（本地 stock 构建 `Armbian-unofficial_26.11.0-trunk_Cm3588-nas_resolute_vendor_6.1.172.img` 实测）。
   - `BRANCH=current` / `edge`（主线）：`config/sources/families/include/rockchip64_common.inc:29-40` 把 `LINUXFAMILY` 改成 `rockchip64` 并显式 `LINUXCONFIG='linux-rockchip64-$BRANCH'`（vendor 走的是另一条：`config/sources/families/rockchip-rk3588.conf:25` 切 `LINUXFAMILY=rk35xx`、不设 `LINUXCONFIG`，于是按名字取 `linux-rk35xx-vendor.config`），而 `config/kernel/linux-rockchip64-current.config:2006` 是 `CONFIG_DRM_ROCKCHIP=`**`m`**，显示驱动要等 initramfs 之后 modprobe，主线也没有 BSP 那套开机 modeset → `console=tty1` 无人接管 → **HDMI「无信号」属预期**，跟线材、HDMI-IN/OUT 接错、EDK2（本板日志里 `edk2|uefi` 零命中，根本没装）、档位裁剪都无关（cm3588-nas 官方档 run `46232057739` 实板：串口正常、屏幕无信号）。
