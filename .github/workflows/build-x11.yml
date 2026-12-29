@@ -615,7 +615,7 @@ jobs:
               echo "::warning::${REL} 自带 libplacebo < 6.338.2（mpv 0.41 硬依赖），自编译 mpv 会中止构建。请改 trixie|noble。"
               ;;
             resolute)
-              echo "::warning::resolute: 有预编译包（rkmpp-deb-scaffold 仓 v2026.10.25-3，拆 rkmpp-stack + mpv-rkmpp 两包）——预拉命中即免源码编译；但 PPA 的 chromium+rkmpp 只发 jammy|noble -> 网页视频仍是软解。"
+              echo "::warning::resolute: 有预编译包（rkmpp-deb-scaffold 仓 latest，当前 v2026.10.25-4，拆 rkmpp-stack + mpv-rkmpp 两包）——预拉命中即免源码编译；但 PPA 的 chromium+rkmpp 只发 jammy|noble -> 网页视频仍是软解。"
               ;;
             forky)
               echo "::warning::forky: Debian 14 在上游属 CSC，且不在 rk35xx-rkmpp-mpv-build.sh 的 SUPPORTED_DISTROS 里（脚本只告警、按通用 Debian 路径继续编 mpp+rga+ffmpeg+mpv，未经该发行版实测）；PPA 无 forky -> 无网页硬解，也没有预编译包（源码编译，6h 预算紧）。"

@@ -346,7 +346,7 @@ function post_install_kernel_debs__rkmpp_mpv() {
 	#   而不是「没包可装 → 回退源码编译」。find 无匹配仍退 0，天然安全且顺序确定。
 	local PREBUILT_DIR="${ASSET_DIR}/prebuilt"
 	local DEB="" DEB2="" PREBUILT_OK=0
-	# ⚠️ 一个 tag 里可能同时装了多个发行版的 deb（scaffold 的 v2026.10.25-3 就含
+	# ⚠️ 一个 tag 里可能同时装了多个发行版的 deb（scaffold 的 v2026.10.25-4 就含
 	#   bookworm/deepin25/noble/resolute/trixie 全套）。所以**不能**按文件名排序取
 	#   第一个 —— 那样会抓成字母序最靠前的 bookworm，再被发行版守卫弃掉、白回退源码编译。
 	#   正确做法：遍历同架构候选，用包内 build-info 的发行版精确匹配本次 RELEASE 才选它。
