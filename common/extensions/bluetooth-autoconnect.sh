@@ -46,6 +46,29 @@
 #      noble / jammy / bookworm / trixie 都适用。守护只走 BlueZ D-Bus，
 #      不打开任何硬件节点，与 SoC、板型、蓝牙芯片、X11/Wayland 会话、
 #      是否自动登录均无关；唯一硬要求是 systemd + bluez。
+#
+#  第四个坑（2026-12-28 h96-m9 板实测，Armbian resolute / WirePlumber 0.5.13 /
+#      PipeWire 1.6.2）：回连与 A2DP 都正常，但开机后**默认 sink 不回音箱**。
+#      WirePlumber 的 find-selected-default-node.lua 给状态文件显式记忆
+#      `default.configured.audio.sink` 所指节点 `30000+priority`，压倒一切优先级
+#      排序；开机早期蓝牙还没连回，默认已被内置声卡占据并写进状态，之后蓝牙
+#      即便 priority 更高（bluez 2010 > alsa 1000）也抢不回。因此守护回连成功后
+#      要以桌面会话用户身份把默认钉回蓝牙的**真实** sink —— 注意 wpctl status
+#      的 Sinks 列表里蓝牙那行常显示为 `Audio/Sink/Internal` 代理节点，对它
+#      `wpctl set-default` 报 "not a device node"，必须从 pw-dump 解析
+#      media.class=Audio/Sink 的 bluez_output 节点 id。
+#
+#  第五个坑（同板）：华为 CM510 被 BlueZ 认作 audio-headset，profile 卡在
+#      headset-head-unit（CVSD 单声道），表现是「连上了但无声/薄声」；且 HFP
+#      状态下输出节点被 mic-loopback filter 搅成 Internal 类。对策是随扩展装一份
+#      WirePlumber conf.d：禁 autoswitch-to-headset-profile + A2DP profile 优先级
+#      钉档（sbc_xq → sbc → headset-head-unit 兜底）。仅在镜像装有 wireplumber 时写入。
+#
+#  h96-m9 复验（2026-12-28，GNOME Wayland）：
+#    - 冷启动约 45s 守护自动回连（首轮 `br-connection-unknown` 失败属预期，
+#      20s 轮询后续轮成功），codec=sbc 无 CVSD；
+#    - journal 见「已自动回连 → sudo -u 桌面用户钉默认」完整链路；
+#    - 全程零人工干预：mpv 立体声流 output_FL > HUAWEI CM510:playback_FL。
 # =============================================================================
 
 function post_armbian_repo_customize_image__bluetooth_autoconnect() {
@@ -55,9 +78,10 @@ function post_armbian_repo_customize_image__bluetooth_autoconnect() {
 	fi
 
 	local bindir="${SDCARD}/usr/local/bin"
+	local libdir="${SDCARD}/usr/local/lib"
 	local unitdir="${SDCARD}/etc/systemd/system"
 	local wantsdir="${unitdir}/multi-user.target.wants"
-	mkdir -p "${bindir}" "${unitdir}" "${wantsdir}"
+	mkdir -p "${bindir}" "${libdir}" "${unitdir}" "${wantsdir}"
 
 	cat >"${bindir}/rk-bluetooth-autoconnect.sh" <<'BTAUTOCONNECT'
 #!/usr/bin/env bash
@@ -75,6 +99,7 @@ function post_armbian_repo_customize_image__bluetooth_autoconnect() {
 #       FAIL_LOG_INTERVAL=120      # 同一台设备回连失败最多这么多秒记一次
 #       INTERVAL=20                # 轮询间隔（秒）
 #       CONNECT_TIMEOUT=12         # 单次 connect 超时（秒）
+#       SET_DEFAULT=0              # 置 0 = 回连后不再把默认 sink 钉回蓝牙
 set -u
 CONF=/etc/rk-bluetooth-autoconnect.conf
 [ -r "$CONF" ] && . "$CONF"
@@ -82,6 +107,7 @@ INTERVAL=${INTERVAL:-20}
 CONNECT_TIMEOUT=${CONNECT_TIMEOUT:-12}
 REQUIRE_TRUSTED=${REQUIRE_TRUSTED:-0}
 FAIL_LOG_INTERVAL=${FAIL_LOG_INTERVAL:-120}
+SET_DEFAULT=${SET_DEFAULT:-1}
 log() { logger -t rk-bt-autoconnect -- "$*"; }
 declare -A LASTFAIL   # 各设备上次「回连失败」的时间戳，用于限频记日志
 
@@ -113,6 +139,19 @@ while :; do
         out=$(timeout "$CONNECT_TIMEOUT" bluetoothctl connect "$mac" 2>&1)
         if printf '%s\n' "$out" | grep -aq 'Connection successful\|Connected: yes'; then
             log "已自动回连 $mac ($(printf '%s\n' "$st" | grep -a 'Name:' | head -1 | sed 's/^[[:space:]]*Name: //'))"
+            # 回连后把默认 sink 钉回蓝牙：WirePlumber 的显式记忆（30000+priority）
+            # 会压过优先级排序，蓝牙迟连时默认已被内置占据（见扩展头注释第四坑）。
+            # 以桌面会话用户身份执行；无会话/无 PipeWire 时静默失败，无副作用。
+            if [ "$SET_DEFAULT" = "1" ] && [ -x /usr/local/lib/rk-bt-setdefault.sh ] &&
+                command -v sudo >/dev/null 2>&1; then
+                for d in /run/user/*; do
+                    u=$(basename "$d")
+                    case "$u" in ''|*[!0-9]*) continue ;; esac
+                    [ "$u" -ge 1000 ] || continue
+                    sudo -u "#$u" XDG_RUNTIME_DIR="$d" DBUS_SESSION_BUS_ADDRESS="unix:path=$d/bus" \
+                        bash /usr/local/lib/rk-bt-setdefault.sh >/dev/null 2>&1 && break
+                done
+            fi
         else
             # 音箱关着机时这行会反复触发，故按设备限频；不限频的话现场翻日志只看到一片失败
             now=$(date +%s)
@@ -126,6 +165,60 @@ while :; do
 done
 BTAUTOCONNECT
 	chmod 755 "${bindir}/rk-bluetooth-autoconnect.sh"
+
+	# 回连成功后的「钉默认 sink」辅助脚本：由守护以桌面会话用户身份调用，
+	# 需外部提供 XDG_RUNTIME_DIR。注意只认 media.class=Audio/Sink 的真实节点，
+	# wpctl status 里显示的蓝牙行多为 Audio/Sink/Internal 代理，set-default 会被拒。
+	cat >"${libdir}/rk-bt-setdefault.sh" <<'BTSETDEFAULT'
+#!/bin/bash
+# rk-bt-setdefault —— 把默认 sink 钉到蓝牙的真实输出节点（Audio/Sink 类）
+: "${XDG_RUNTIME_DIR:?需要桌面会话环境}"
+export XDG_RUNTIME_DIR
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+ID=""
+for _ in $(seq 1 15); do
+  ID=$(pw-dump 2>/dev/null | python3 -c "
+import sys, json
+for o in json.load(sys.stdin):
+    p = o.get('info', {}).get('props', {})
+    if p.get('media.class') == 'Audio/Sink' and str(p.get('node.name','')).startswith('bluez_output'):
+        print(o['id'])
+        break
+")
+  [ -n "$ID" ] && break
+  sleep 2
+done
+[ -n "$ID" ] && wpctl set-default "$ID"
+BTSETDEFAULT
+	chmod 755 "${libdir}/rk-bt-setdefault.sh"
+
+	# A2DP 钉档：禁 HFP 自动切换 + profile 优先级（针对被 BlueZ 认作 audio-headset
+	# 的音箱卡在 CVSD 单声道 profile 的场景，见扩展头注释第五坑）。
+	# 未装 wireplumber 的镜像（server 档）不写，免得留无主配置。
+	if [[ -d "${SDCARD}/usr/share/wireplumber" ]]; then
+		local wpconf="${SDCARD}/etc/wireplumber/wireplumber.conf.d"
+		mkdir -p "${wpconf}"
+		cat >"${wpconf}/51-bluez-a2dp.conf" <<'BTA2DPCONF'
+# 蓝牙音频钉档（bluetooth-autoconnect 扩展随装）：
+#  1. 禁「通话活动自动切 HFP」—— headset-head-unit 是 CVSD 单声道，切过去就无声/薄声；
+#  2. profile 优先级：A2DP 立体声（首选 LDAC 类 sbc_xq 命名位，实际按设备支持的
+#     A2DP profile 命中），headset-head-unit 仅作兜底。
+policy.bluetooth.autoswitch-to-headset-profile = false
+device.profile.priority.rules = [
+  {
+    matches = [
+      { "device.api" = "bluez5" },
+    ]
+    actions = {
+      "update-props" = {
+        priorities = [ "a2dp-sink-sbc_xq", "a2dp-sink", "headset-head-unit" ]
+      }
+    }
+  },
+]
+BTA2DPCONF
+		chmod 644 "${wpconf}/51-bluez-a2dp.conf"
+	fi
 
 	cat >"${unitdir}/rk-bluetooth-autoconnect.service" <<'BTAUTOUNIT'
 [Unit]
@@ -158,16 +251,18 @@ BTAUTOUNIT
 # REQUIRE_TRUSTED=0          # 置 1 = 只连授信(Trusted)设备（旧行为；GNOME 配对音频不写授信）
 # INTERVAL=20                # 轮询间隔（秒）
 # CONNECT_TIMEOUT=12         # 单次 connect 超时（秒）
+# SET_DEFAULT=1              # 置 0 = 回连后不把默认 sink 钉回蓝牙
 BTAUTOCONF
 		chmod 644 "${SDCARD}/etc/rk-bluetooth-autoconnect.conf"
 	fi
 
-	# 落地终验：脚本可执行、unit 存在、enable 链接指向正确
+	# 落地终验：脚本可执行、unit 存在、enable 链接指向正确、钉默认脚本就位
 	if [[ -x "${bindir}/rk-bluetooth-autoconnect.sh" ]] &&
+		[[ -x "${libdir}/rk-bt-setdefault.sh" ]] &&
 		[[ -f "${unitdir}/rk-bluetooth-autoconnect.service" ]] &&
 		[[ -L "${wantsdir}/rk-bluetooth-autoconnect.service" ]] &&
 		bash -n "${bindir}/rk-bluetooth-autoconnect.sh"; then
-		display_alert "Extension: ${EXTENSION}" "蓝牙自动回连守护已装并 enable（开机自启）" "info"
+		display_alert "Extension: ${EXTENSION}" "蓝牙自动回连守护已装并 enable（开机自启，回连后自动钉默认 sink）" "info"
 	else
 		display_alert "Extension: ${EXTENSION}" "蓝牙自动回连守护落地校验失败" "err"
 		return 1
