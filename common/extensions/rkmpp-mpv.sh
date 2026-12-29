@@ -210,6 +210,17 @@ function _rkmpp_mpv__ensure_mpp_ppa() {
 	return 0
 }
 
+# 从预编译 deb 读其构建发行版：build-info 在 rkmpp-stack 或 mpv-rkmpp 两处之一，
+# 键名老包用 DISTRO_CODENAME=、scaffold 新包用 DISTRO=，都认；读不到回空串。
+function _rkmpp_mpv__deb_distro() {
+	local deb="$1" bi d
+	bi="$(dpkg-deb --fsys-tarfile "${deb}" 2>/dev/null \
+		| tar -xO -P ./usr/local/share/rkmpp-stack/build-info ./usr/local/share/mpv-rkmpp/build-info 2>/dev/null || true)"
+	d="$(printf '%s\n' "${bi}" | sed -n 's/^DISTRO_CODENAME=//p' | head -1)"
+	[[ -n "${d}" ]] || d="$(printf '%s\n' "${bi}" | sed -n 's/^DISTRO=//p' | head -1)"
+	printf '%s' "${d}"
+}
+
 function extension_prepare_config__rkmpp_mpv() {
 	# 仅 vendor 内核 + Rockchip rk35xx/rk3588 家族（BSP 内核才带 rkmpp/RGA 驱动）
 	if [[ ! ( "${LINUXFAMILY}" =~ ^(rk35xx|rockchip-rk3588)$ && "${BRANCH}" == "vendor" ) ]]; then
@@ -335,34 +346,39 @@ function post_install_kernel_debs__rkmpp_mpv() {
 	#   而不是「没包可装 → 回退源码编译」。find 无匹配仍退 0，天然安全且顺序确定。
 	local PREBUILT_DIR="${ASSET_DIR}/prebuilt"
 	local DEB="" DEB2="" PREBUILT_OK=0
-	DEB="$(find "${PREBUILT_DIR}" -maxdepth 1 -type f -name "rkmpp-stack_*_${ARCH:-arm64}.deb" 2>/dev/null | LC_ALL=C sort | head -1 || true)"
+	# ⚠️ 一个 tag 里可能同时装了多个发行版的 deb（scaffold 的 v2026.10.25-3 就含
+	#   bookworm/deepin25/noble/resolute/trixie 全套）。所以**不能**按文件名排序取
+	#   第一个 —— 那样会抓成字母序最靠前的 bookworm，再被发行版守卫弃掉、白回退源码编译。
+	#   正确做法：遍历同架构候选，用包内 build-info 的发行版精确匹配本次 RELEASE 才选它。
+	local _tgt_arch="${ARCH:-arm64}" _tgt_distro="${RELEASE:-unknown}" _cand _d
+	for _cand in $(find "${PREBUILT_DIR}" -maxdepth 1 -type f -name "rkmpp-stack_*_${_tgt_arch}.deb" 2>/dev/null | LC_ALL=C sort); do
+		[[ "$(dpkg-deb -f "${_cand}" Architecture 2>/dev/null || echo unknown)" == "${_tgt_arch}" ]] || continue
+		_d="$(_rkmpp_mpv__deb_distro "${_cand}")"
+		[[ -n "${_d}" ]] || _d="trixie"   # 老包无 build-info：它就是在 trixie 上编的
+		if [[ "${_d}" == "${_tgt_distro}" ]]; then DEB="${_cand}"; break; fi
+	done
 	# scaffold 新链（2026.10.25-3 起）把 mpv 主程拆成独立包 mpv-rkmpp（Depends 锁同版本
-	# rkmpp-stack）；老链单包含 mpv，无此文件。同架构才认。
-	DEB2="$(find "${PREBUILT_DIR}" -maxdepth 1 -type f -name "mpv-rkmpp_*_${ARCH:-arm64}.deb" 2>/dev/null | LC_ALL=C sort | tail -1 || true)"
-	if [[ -n "${DEB2}" ]] && [[ "$(dpkg-deb -f "${DEB2}" Architecture 2>/dev/null || echo unknown)" != "${ARCH:-arm64}" ]]; then
-		DEB2=""
-	fi
+	# rkmpp-stack）；老链单包含 mpv，无此文件。同样按 build-info 发行版挑，挑不到不致命
+	# （老链本就没有 mpv-rkmpp，装 rkmpp-stack 即含 mpv）。
+	for _cand in $(find "${PREBUILT_DIR}" -maxdepth 1 -type f -name "mpv-rkmpp_*_${_tgt_arch}.deb" 2>/dev/null | LC_ALL=C sort); do
+		[[ "$(dpkg-deb -f "${_cand}" Architecture 2>/dev/null || echo unknown)" == "${_tgt_arch}" ]] || continue
+		_d="$(_rkmpp_mpv__deb_distro "${_cand}")"
+		if [[ -n "${_d}" && "${_d}" != "${_tgt_distro}" ]]; then continue; fi
+		DEB2="${_cand}"; break
+	done
 
-	# ---- 2.5a 发行版/架构守卫：预编译包只对「编译它的发行版+架构」有效 ----
-	# rkmpp-stack.deb 的 Depends 由 dpkg-shlibdeps 从编译机 SONAME 算出，二进制也
-	# 由编译机 glibc 链接。换发行版（trixie→noble/bookworm/deepin）或换架构都不能复用，
-	# 必须在本机重编。包里 /usr/local/share/rkmpp-stack/build-info 记录了构建时的
-	# ARCH / DISTRO_CODENAME；scaffold 仓新链（2026.10.25-3 起）同一位置写的是 DISTRO=，
-	# 两个键名都认；旧包（无该文件）按 trixie 处理（它就是在 trixie 上编的）。
+	# ---- 2.5a 发行版/架构守卫结果 ----
+	# rkmpp-stack.deb 的 Depends 由 dpkg-shlibdeps 从编译机 SONAME 算出，二进制也由编译机
+	# glibc 链接，换发行版/架构都不能复用，必须在本机重编。上面的选择循环已按 build-info
+	# 的 ARCH/发行版匹配 RELEASE 才选中；若目录里没有任何匹配包，DEB 留空 → 走源码编译。
 	if [[ -n "${DEB}" ]]; then
-		local _deb_arch _deb_distro _tgt_arch _tgt_distro _bi
-		_tgt_arch="${ARCH:-arm64}"
-		_tgt_distro="${RELEASE:-unknown}"
-		_deb_arch="$(dpkg-deb -f "${DEB}" Architecture 2>/dev/null || echo unknown)"
-		_bi="$(dpkg-deb --fsys-tarfile "${DEB}" 2>/dev/null \
-			| tar -xO ./usr/local/share/rkmpp-stack/build-info 2>/dev/null || true)"
-		_deb_distro="$(printf '%s\n' "${_bi}" | sed -n 's/^DISTRO_CODENAME=//p' | head -1)"
-		[[ -n "${_deb_distro}" ]] || _deb_distro="$(printf '%s\n' "${_bi}" | sed -n 's/^DISTRO=//p' | head -1)"
-		[[ -n "${_deb_distro}" ]] || _deb_distro="trixie"
-		if [[ "${_deb_arch}" != "${_tgt_arch}" || "${_deb_distro}" != "${_tgt_distro}" ]]; then
-			display_alert "预编译包为 ${_deb_arch}/${_deb_distro}，目标为 ${_tgt_arch}/${_tgt_distro}：跨发行版/跨架构必须重编，转为源码编译" "${EXTENSION}" "warn"
-			DEB=""
-		fi
+		display_alert "预编译包命中: $(basename "${DEB}")（${_tgt_arch}/${_tgt_distro}）" "${EXTENSION}" "info"
+	else
+		local _avail=""
+		for _cand in $(find "${PREBUILT_DIR}" -maxdepth 1 -type f -name "rkmpp-stack_*_${_tgt_arch}.deb" 2>/dev/null | LC_ALL=C sort); do
+			_avail="${_avail:+${_avail}, }$(basename "${_cand}")[$(_rkmpp_mpv__deb_distro "${_cand}") or trixie]"
+		done
+		[[ -n "${_avail}" ]] && display_alert "预编译包目录有 ${_avail}，但无一匹配目标 ${_tgt_arch}/${_tgt_distro}：跨发行版/跨架构必须重编，转为源码编译" "${EXTENSION}" "warn"
 	fi
 
 	if [[ -n "${DEB}" && "${RKMPP_MPV_PREBUILT:-yes}" == "yes" ]]; then

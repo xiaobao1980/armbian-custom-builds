@@ -53,10 +53,17 @@ for ENTRY in ${TAGS}; do
 	TAG="${ENTRY%@*}"
 	REPO="${ENTRY#*@}"
 	[ "${REPO}" = "${TAG}" ] && REPO="${GH_REPO}"
-	# 主包 rkmpp-stack 拉到即算命中；拆包链再补拉 mpv-rkmpp（老 tag 无此包，失败忽略）
+	# scaffold 新链一个 tag 内含多发行版 deb、文件名带 codename → 先按本发行版精确匹配，
+	# 只拉对应那一枚（免把全套 5 个发行版 ~127MB 都拖下来）。老链一个 tag 一枚 deb、
+	# 文件名不带 codename → 精确匹配落空时退回宽 pattern。
 	if gh release download "${TAG}" --repo "${REPO}" \
-		--pattern 'rkmpp-stack_*_arm64.deb' --dir "${DEST_DIR}"; then
+		--pattern "rkmpp-stack_*_${RELEASE}_arm64.deb" --dir "${DEST_DIR}" 2>/dev/null \
+		|| gh release download "${TAG}" --repo "${REPO}" \
+		--pattern 'rkmpp-stack_*_arm64.deb' --dir "${DEST_DIR}" 2>/dev/null; then
+		# 拆包链再补拉 mpv-rkmpp（同规则；老 tag 无此包，失败忽略）
 		gh release download "${TAG}" --repo "${REPO}" \
+			--pattern "mpv-rkmpp_*_${RELEASE}_arm64.deb" --dir "${DEST_DIR}" 2>/dev/null \
+			|| gh release download "${TAG}" --repo "${REPO}" \
 			--pattern 'mpv-rkmpp_*_arm64.deb' --dir "${DEST_DIR}" 2>/dev/null || true
 		echo "预编译包已就位（${REPO}/${TAG} / RELEASE=${RELEASE}）:"
 		ls -lh "${DEST_DIR}"
