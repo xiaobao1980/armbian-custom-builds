@@ -82,7 +82,7 @@ scripts/
 
 ## 在线编译（GitHub Actions）
 
-Actions 页面七个入口：
+Actions 页面八个入口：
 
 1. **Build Armbian Image (单板)** — 下拉式参数（参照 ophub/amlogic-s9xxx-armbian 的交互），跑完在 Artifacts 下载 `*.img.xz`（保留 90 天）。
 2. **Build All Boards (矩阵)** — 全部已登记板卡并行矩阵构建（名单是 `build-all.yml` 里的 `ALL_LIST`，与 `boards/` 目录一一对应），可用 `boards` 输入筛选（如 `h96s,am60-sa12`）。该输入是自由文本，因此 matrix job 会拆逗号、去空格后**比对板卡白名单**：出现未知板卡名直接失败，不会带着它去拼 `boards/<x>/build.env` 路径。
@@ -90,6 +90,7 @@ Actions 页面七个入口：
 5. **Build Armbian Official (最小定制)** — 官方档：只加中国时区 + 开机校时 + 中国源，其余按官方默认；非桌面向默认再带 USB 自动挂载 + `audio-switch`（`non_desktop_tools` 可关）；h96s 另有「板载硬件使能例外」——上游扩展 `radxa-aic8800` 补 WiFi 驱动 + 蓝牙自启两件套进镜像，详见「定制版工作流」表末行与其下的 🏛️ 说明。
 6. **Build Kernel .deb (板卡 / 内核分支可选)** — 只编内核出 `.deb`，不做 rootfs、不出镜像（上游 `compile.sh kernel` 走 artifact 捷径）。板卡按 `boards` 输入筛选（白名单同 `build-all`），内核分支可选 `auto`（用各板 build.env 的 `BRANCH`）/ `vendor` / `edge` / `current`，另有 `dtb-only` 模式只重编 dtbs 出 `linux-dtb` 包。产物走 Artifacts，`publish_release` 可发 Release，板子上 `dpkg -i linux-image-*.deb linux-dtb-*.deb` 即可升内核、免重刷镜像。
 7. **Build u-boot .deb (板卡可选)** — 只编 u-boot 出 `linux-u-boot-<BOARD>-<BRANCH>` 的 `.deb`（上游 `compile.sh uboot`，含 ATF/crust 依赖链），改 `userpatches/u-boot` 补丁或 BOOTCONFIG 后不必跑整条镜像线。BRANCH 固定取 build.env（进包名，与镜像一致）；RELEASE 不参与 uboot artifact 的版本哈希。板端升级：普通 `dpkg -i` 只铺文件不动引导，真正写启动区要 `FORCE_UBOOT_UPDATE=yes dpkg -i --reinstall`（postinst 门控），Release Notes 里带备份与变砖警告。
+8. **Build rkmpp-stack prebuilt deb (出预编译包)** — 给某个发行版编一枚 `rkmpp-stack_<mpv>_arm64.deb`（`base_image` 输入选目标发行版容器，如 `ubuntu:resolute`），在 **ubuntu-24.04-arm 原生 arm64 runner** 上跑 `rk35xx-rkmpp-mpv-build.sh build` + `mkdeb-rkmpp-stack.sh`，免 qemu。核验只信 deb 本身：解包读 `build-info`，`ARCH`/`DISTRO_CODENAME` 与目标不符即拒发。发布 tag `rkmpp-stack-v<mpv>-<codename>-arm64`，与 `fetch-prebuilt-rkmpp.sh` 的映射命名一致。
 
 单板手动触发的参数一览（全部为下拉，选 `default` 即回落该板 `build.env`）：
 
@@ -223,8 +224,11 @@ Actions 页面七个入口：
 > **四个 workflow 都在 args 步骤解析出最终 `RELEASE` 之后调用**（原先无条件先下 noble 包的写法等于没下：
 > 扩展读包内 `/usr/local/share/rkmpp-stack/build-info` 的 `DISTRO_CODENAME` 与本次 `RELEASE` 比对，
 > 发行版或架构不匹配就把包丢弃、回退 chroot 源码编译，6h 超时风险原封不动回来）。
-> 现有 tag 只有两条有效链：`noble → rkmpp-stack-v0.41.0-noble-arm64`、
-> `trixie → rkmpp-stack-v0.41.0-2`（`-1` 从未发布，列出仅为兼容）；`bookworm` / `jammy` / `resolute` / `forky`
+> 现有 tag 三条链：`noble → rkmpp-stack-v0.41.0-noble-arm64`、
+> `trixie → rkmpp-stack-v0.41.0-2`（`-1` 从未发布，列出仅为兼容）、
+> `resolute → rkmpp-stack-v0.41.0-resolute-arm64`（由「Build rkmpp-stack prebuilt deb」入口
+> 在 arm64 runner + 目标发行版容器里产出；tag 未发布前该脚本找不到就自动回退源码编译）；
+> `bookworm` / `jammy` / `forky`
 > 没有预编译包 → 脚本直接 notice 返回 0，扩展走源码编译。脚本**任何失败都只告警、不返回非零**，
 > 构建不会在下载环节中断。
 

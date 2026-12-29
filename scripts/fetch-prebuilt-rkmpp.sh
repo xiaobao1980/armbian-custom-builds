@@ -24,12 +24,14 @@ RELEASE="${1:-}"
 DEST_DIR="${DEST_DIR:-armbian-build/userpatches/extensions/rkmpp-mpv/prebuilt}"
 GH_REPO="${GH_REPO:-}"
 
-# tag 清单：noble / trixie 各只有一条有效链（-1 从未发布，留着只为兼容历史）
+# tag 清单：noble / resolute 各一条有效链；trixie 走修订号链（-1 从未发布，留着只为兼容历史）。
+# 新链由 .github/workflows/build-rkmpp-stack.yml 产出（arm64 runner + 目标发行版容器）。
 case "${RELEASE}" in
-	noble)  TAGS="rkmpp-stack-v0.41.0-noble-arm64" ;;
-	trixie) TAGS="rkmpp-stack-v0.41.0-2 rkmpp-stack-v0.41.0-1" ;;
+	noble)    TAGS="rkmpp-stack-v0.41.0-noble-arm64" ;;
+	trixie)   TAGS="rkmpp-stack-v0.41.0-2 rkmpp-stack-v0.41.0-1" ;;
+	resolute) TAGS="rkmpp-stack-v0.41.0-resolute-arm64" ;;
 	*)
-		echo "::notice::RELEASE=${RELEASE:-<空>} 没有对应的预编译包（只有 noble/trixie 出过），rkmpp-mpv 将走源码编译；bookworm/jammy 的可行性见 README 的硬解组合矩阵"
+		echo "::notice::RELEASE=${RELEASE:-<空>} 没有对应的预编译包（noble/trixie/resolute 出过），rkmpp-mpv 将走源码编译；bookworm/jammy 的可行性见 README 的硬解组合矩阵"
 		exit 0
 		;;
 esac

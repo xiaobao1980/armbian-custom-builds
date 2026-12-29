@@ -1,0 +1,193 @@
+name: Build rkmpp-stack prebuilt deb (出预编译包)
+
+# 给某个发行版编一枚 rkmpp-stack_<ver>_arm64.deb 预编译包，发 Release tag，
+# 供 scripts/fetch-prebuilt-rkmpp.sh 在各镜像构建入口按 RELEASE 拉取 ——
+# 有对应 tag 后，该发行版的 X11/Wayland 定制版不再走 chroot 源码编译（省 4h+，
+# 也就绕开 Actions 6h 上限）。
+#
+# 为什么不用本机 / x86 runner：rkmpp-stack.deb 绑定「编译时的发行版 + 架构」
+#   （Depends 由 dpkg-shlibdeps 从本机 SONAME 算出、二进制按本机 glibc 链接），
+#   必须在目标发行版的 arm64 环境里编。本机是 Intel x86、无 docker；
+#   ubuntu-24.04-arm 托管 runner 是原生 aarch64（可用性由 probe-arm64-runner.yml
+#   实测过），容器里跑 ubuntu:<codename> 即等价于「在那发行版上编」。
+#
+# 为什么能进容器（脚本逐段核实过，common/extensions/rkmpp-mpv/rk35xx-rkmpp-mpv-build.sh）：
+#   · 依赖全走 apt（install_deps），克隆源 github 优先、gitee 兜底（git_clone_retry）；
+#   · 板载设备侧动作都有存在性守卫：/proc/mpp_service 判可写（:547）、
+#     /boot/armbianEnv.txt 判存在（:563）、播放验证缺测试片只跳过（:672）；
+#   · verify 的 `mpv --hwdec=help | grep rkmpp` 不需要显示器；
+#   · BUILD_DEB=yes 让 build 末尾自动调同目录 mkdeb-rkmpp-stack.sh 出 deb。
+#
+# 产物核验（不信任日志，信任 deb 本身）：解包读 /usr/local/share/rkmpp-stack/build-info，
+# DISTRO_CODENAME/ARCH 与本次目标不符就拒发。
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_image:
+        description: "编译容器镜像（Debian 系 arm64；Ubuntu 如 ubuntu:resolute，Debian 如 debian:bookworm-slim，deepin 用 deepin/deepin:latest）"
+        required: true
+        default: "ubuntu:resolute"
+        type: string
+      publish_release:
+        description: "核验通过后发布 Release tag rkmpp-stack-v<mpv>-<codename>-arm64"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    permissions:
+      contents: write    # 发布 Release 需要
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 镜像即「目标发行版」：codename 从容器里的 os-release 读，不信输入框手填值。
+      - name: 拉取容器镜像并解析 codename
+        id: distro
+        env:
+          BASE_IMAGE: ${{ inputs.base_image }}
+        run: |
+          set -euo pipefail
+          # 只放行 [a-zA-Z0-9._/:@-]，防注入；其余字符（空格、$、引号等）直接拒。
+          [[ "${BASE_IMAGE}" =~ ^[A-Za-z0-9._/:@-]+$ ]] \
+            || { echo "::error::base_image 含非法字符: '${BASE_IMAGE}'"; exit 1; }
+          docker pull "${BASE_IMAGE}"
+          CODENAME="$(docker run --rm "${BASE_IMAGE}" \
+            bash -lc 'set -a; . /etc/os-release; set +a; echo "${VERSION_CODENAME:-${UBUNTU_CODENAME:-unknown}}"')"
+          ARCH="$(docker run --rm "${BASE_IMAGE}" uname -m)"
+          echo "目标发行版 codename=${CODENAME} / 容器架构=${ARCH}"
+          [ "${ARCH}" = "aarch64" ] \
+            || { echo "::error::镜像 ${BASE_IMAGE} 是 ${ARCH}，不是 arm64（deb 架构绑定，不能用 qemu 混编）"; exit 1; }
+          {
+            echo "codename=${CODENAME}"
+            echo "image=${BASE_IMAGE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 容器内编译 rkmpp 栈并打包 deb
+        env:
+          BASE_IMAGE: ${{ inputs.base_image }}
+        # ffmpeg-rockchip + mpv 全套原生编译，arm runner 实测预期 1~2 小时；
+        # 单独留 4 小时，job 级 5 小时给核验与发布余量。
+        timeout-minutes: 240
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/rk-out"   # docker -v 只收绝对规范路径，带 .. 会被拒
+          mkdir -p "$OUT"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE":/work:ro \
+            -v "$OUT":/out \
+            -e BUILD_BASE=/tmp/rkmpp-build \
+            -e OUTDIR=/out \
+            -e BUILD_DEB=yes \
+            -w /tmp \
+            "${BASE_IMAGE}" \
+            bash -c "cp -a /work/common/extensions/rkmpp-mpv /tmp/rkmpp && JOBS=\$(nproc) bash /tmp/rkmpp/rk35xx-rkmpp-mpv-build.sh build"
+          echo "--- 产物:"
+          ls -lh "$OUT"
+          mkdir -p rkmpp-deb
+          cp -a "$OUT"/. rkmpp-deb/
+          # 编译日志（脚本 tee 进 BUILD_BASE/build.log）在容器里已随容器删除，
+          # 但脚本 stdout/stderr 全量进了本步骤日志，失败取证看 Actions 页面即可。
+
+      - name: 核验 deb（架构/发行版/组件自述）
+        id: verify
+        env:
+          WANT_CODENAME: ${{ steps.distro.outputs.codename }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          DEBS=(rkmpp-deb/rkmpp-stack_*_arm64.deb)
+          [ ${#DEBS[@]} -gt 0 ] || { echo "::error::没有 rkmpp-stack_*_arm64.deb 产物"; ls -la rkmpp-deb/ || true; exit 1; }
+          DEB="${DEBS[0]}"
+          [ ${#DEBS[@]} -eq 1 ] || echo "::warning::出多枚 deb，取第一枚: ${DEBS[*]}"
+          echo "=== 包元数据 ==="
+          dpkg-deb -f "$DEB" Package Version Architecture Depends
+          echo "=== build-info ==="
+          BI="$(dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/local/share/rkmpp-stack/build-info)"
+          printf '%s\n' "$BI"
+          echo "$BI" > rkmpp-deb/build-info.txt
+          grep -Fxq "ARCH=arm64" <<<"$BI" \
+            || { echo "::error::build-info ARCH 不是 arm64"; exit 1; }
+          grep -Fxq "DISTRO_CODENAME=${WANT_CODENAME}" <<<"$BI" \
+            || { echo "::error::build-info DISTRO_CODENAME ($(grep ^DISTRO_CODENAME= <<<"$BI")) ≠ 目标 ${WANT_CODENAME} —— deb 发行版绑定，不能发"; exit 1; }
+          MPV_VER="$(grep '^MPV=' <<<"$BI" | cut -d= -f2)"
+          [ -n "${MPV_VER}" ] || { echo "::error::build-info 没有 MPV 版本"; exit 1; }
+          echo "deb=${DEB}" >> "$GITHUB_OUTPUT"
+          echo "mpv=${MPV_VER}" >> "$GITHUB_OUTPUT"
+          echo "核验通过: $(basename "$DEB") / mpv ${MPV_VER} / ${WANT_CODENAME}"
+
+      - name: 上传 deb 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: rkmpp-stack-deb-${{ steps.distro.outputs.codename }}-${{ github.run_number }}
+          path: |
+            rkmpp-deb/rkmpp-stack_*_arm64.deb
+            rkmpp-deb/build-info.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: 发布预编译包到 GitHub Releases
+        if: ${{ success() && inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODENAME: ${{ steps.distro.outputs.codename }}
+          DEB: ${{ steps.verify.outputs.deb }}
+          MPV_VER: ${{ steps.verify.outputs.mpv }}
+          BASE_IMAGE: ${{ steps.distro.outputs.image }}
+        run: |
+          set -euo pipefail
+          TAG="rkmpp-stack-v${MPV_VER}-${CODENAME}-arm64"
+          SIZE="$(numfmt --to=iec "$(stat -c%s "$DEB")")"
+          SHA="$(sha256sum "$DEB" | awk '{print substr($1,1,16)}')"
+
+          NOTES="## rkmpp-stack ${MPV_VER} (arm64, ${CODENAME})
+
+          ${BASE_IMAGE} 容器（GitHub ubuntu-24.04-arm 原生 arm64 runner）里由
+          \`rk35xx-rkmpp-mpv-build.sh build\` + \`mkdeb-rkmpp-stack.sh\` 产出的预编译硬解栈：
+          \`mpp → rkrga → ffmpeg-rockchip(隔离安装) → mpv v${MPV_VER} + rkmpp 后端补丁\`。
+
+          | 文件 | 大小 | sha256(前16) |
+          |---|---|---|
+          | \`$(basename "$DEB")\` | ${SIZE} | ${SHA}… |
+
+          包内 \`/usr/local/share/rkmpp-stack/build-info\` 关键项：
+          \`\`\`
+          $(cat rkmpp-deb/build-info.txt)
+          \`\`\`
+          ⚠️ 绑定「${CODENAME} + arm64」：Depends 由 dpkg-shlibdeps 从该发行版 SONAME 算出，
+          换发行版/换架构必须在对应环境重编（rkmpp-mpv 扩展会按 build-info 比对、不符即弃包回退源码编译）。
+
+          ### 安装
+          \`\`\`bash
+          sudo apt-get install -y ./$(basename "$DEB")   # 自动补运行库
+          # 4K 满帧还需（deb 不含内核侧）：/boot/armbianEnv.txt 加 extraboardargs=cma=512M 后重启
+          \`\`\`
+
+          [构建日志](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+          "
+
+          if gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release ${TAG} 已存在 —— 确认要覆盖请先手工删除，或改码重跑"
+            exit 1
+          fi
+          # 与其它入口同款：建空 release → 等一致性窗口 → 逐轮核对补传 → 终验。
+          gh release create "${TAG}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "rkmpp-stack ${MPV_VER} (arm64, ${CODENAME})" \
+            --notes "${NOTES}"
+          sleep 20
+          for round in 1 2 3 4 5; do
+            HAVE="$(gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+            if printf '%s\n' "$HAVE" | grep -Fxq "$(basename "$DEB")"; then break; fi
+            gh release upload "${TAG}" "$DEB" --repo "$GITHUB_REPOSITORY" --clobber \
+              || echo "::warning::第 ${round} 轮上传未成功, 下一轮再试"
+            sleep 20
+          done
+          HAVE="$(gh release view "${TAG}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          printf '%s\n' "$HAVE" | grep -Fxq "$(basename "$DEB")" \
+            || { echo "::error::Release ${TAG} 缺资产 $(basename "$DEB")"; exit 1; }
+          echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"

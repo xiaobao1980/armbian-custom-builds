@@ -620,7 +620,7 @@ jobs:
             *)
               # 这两档除了「无网页硬解」，mpv 侧也各有一个坑，提前喊出来（扩展构建期会自证）
               case "${REL}" in
-                resolute) echo "::warning::resolute: mpv 侧在 rk35xx-rkmpp-mpv-build.sh 的 SUPPORTED_DISTROS 里可自编译，但没出过 resolute 预编译包 -> chroot 源码编译，6h 预算紧。" ;;
+                resolute) echo "::warning::resolute: mpv 侧有预编译包（rkmpp-stack-v0.41.0-resolute-arm64，由 build-rkmpp-stack.yml 产出）-> 预拉命中即免 chroot 源码编译；没发这个 tag 前仍走源码编译，6h 预算紧。" ;;
                 forky) echo "::warning::forky: Debian 14 在上游属 CSC；且不在 rk35xx-rkmpp-mpv-build.sh 的 SUPPORTED_DISTROS 里（脚本只告警、按通用 Debian 路径继续编 mpp+rga+ffmpeg+mpv，未经该发行版实测），同样没有预编译包 -> 源码编译，6h 预算紧。" ;;
               esac
               if [ "${IN_ALLOW_NO_HWDEC}" = "true" ]; then
