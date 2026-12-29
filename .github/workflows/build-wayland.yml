@@ -171,6 +171,18 @@ on:
         required: false
         default: true
 
+      reuse_kernel_uboot_debs:
+        description: "reuse 模式下先查本仓 Releases 里 build-kernel/build-uboot 发过的同板同分支 deb, 命中即跳过内核/u-boot 编译 (在 Actions 缓存之上再加一层跨 workflow 兜底)"
+        type: boolean
+        required: false
+        default: true
+
+      publish_kernel_uboot_debs:
+        description: "本次若现编了内核/u-boot, 顺带把 deb 回传发布到 Releases (kernel-<板>-<分支>-* / uboot-... tag), 供下次复用"
+        type: boolean
+        required: false
+        default: true
+
       publish_release:
         description: "构建成功后发布到 GitHub Releases"
         type: boolean
@@ -573,6 +585,21 @@ jobs:
           IN_RELEASE: ${{ steps.args.outputs.release }}
         run: bash scripts/fetch-prebuilt-rkmpp.sh "${IN_RELEASE}"
 
+      # 在 Actions 缓存之上再加一层跨 workflow 兜底：查本仓 Releases 里 build-kernel/build-uboot
+      # 发过的同板同分支 deb，拉进 output/debs/ 让 Armbian reversioned-cache 命中、跳过内核/u-boot 编译。
+      # 安全性由 deb 文件名内嵌的内容哈希兜住：build_ref/补丁一变即自动不命中、回退源码编译。
+      # 步骤始终运行（内部按 MODE/开关决定是否下载），确保 outputs 稳定供回传步骤判断。
+      - name: 兜底拉取历史 kernel/u-boot deb (命中即免编译)
+        id: kub-debs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          IN_BOARD: ${{ steps.args.outputs.board }}
+          IN_BRANCH: ${{ steps.args.outputs.branch }}
+          IN_MODE: ${{ inputs.kernel_uboot_mode }}
+          IN_REUSE_ON: ${{ inputs.reuse_kernel_uboot_debs }}
+        run: bash scripts/fetch-prebuilt-kernel-uboot.sh "${IN_BOARD}" "${IN_BRANCH}" "${IN_MODE}" "${IN_REUSE_ON}"
+
       - name: 预检 (Wayland 硬解栈可用性)
         env:
           ABOARD_IN: ${{ steps.args.outputs.board }}
@@ -734,6 +761,27 @@ jobs:
         with:
           path: armbian-build/output/debs
           key: ${{ steps.cache-key.outputs.debs_save }}
+
+      # 本次若现编了内核/u-boot（兜底未命中 / fresh 模式），把成品 deb 回传发布到 Releases，
+      # 喂给下次镜像构建或 build-kernel/build-uboot 的复用链。只发本次真编的那几类，
+      # 命中（复用来的）的不重复发。发布走脚本里的「建空 release→逐轮核对补传→终验」防 404/422。
+      - name: 回传新编 kernel/u-boot deb 到 Releases (供下次复用)
+        if: ${{ success() && inputs.publish_kernel_uboot_debs && (steps.kub-debs.outputs.kernel_deb == 'miss' || steps.kub-debs.outputs.uboot_deb == 'miss') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          IN_BOARD: ${{ steps.args.outputs.board }}
+          IN_BRANCH: ${{ steps.args.outputs.branch }}
+          K_HIT: ${{ steps.kub-debs.outputs.kernel_deb }}
+          U_HIT: ${{ steps.kub-debs.outputs.uboot_deb }}
+        run: |
+          set -uo pipefail
+          KINDS=""
+          [ "${K_HIT}" = "miss" ] && KINDS="${KINDS} kernel"
+          [ "${U_HIT}" = "miss" ] && KINDS="${KINDS} uboot"
+          if [ -z "${KINDS// /}" ]; then echo "本次 kernel/u-boot 均命中，无需回传"; exit 0; fi
+          # shellcheck disable=SC2086
+          bash scripts/publish-kernel-uboot-debs.sh "${IN_BOARD}" "${IN_BRANCH}" ${KINDS}
 
       - name: 保存 rootfs 为新历史基线
         if: ${{ success() && inputs.save_cache && steps.cache-payload.outputs.rootfs == 'yes' && steps.rootfs-cache.outputs.cache-matched-key == '' }}
