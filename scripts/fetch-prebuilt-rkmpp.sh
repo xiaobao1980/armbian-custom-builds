@@ -26,12 +26,14 @@ GH_REPO="${GH_REPO:-}"
 
 # tag 清单：noble / resolute 各一条有效链；trixie 走修订号链（-1 从未发布，留着只为兼容历史）。
 # 新链由 .github/workflows/build-rkmpp-stack.yml 产出（arm64 runner + 目标发行版容器）。
-# 支持 "tag@owner/repo" 语法指定包所在仓库（缺省 GH_REPO）：resolute 自 2026.10.25-3 起
-# 改在 rkmpp-deb-scaffold 仓发布，且拆成 rkmpp-stack（栈）+ mpv-rkmpp（mpv 主程）两包。
+# 支持 "tag@owner/repo" 语法指定包所在仓库（缺省 GH_REPO）；tag 写 "LATEST" 则动态取该仓
+# 最新 release（不写死版本号，免得出包方每 bump 一次修订号就得改脚本）。resolute 自
+# 2026.10.25 起改在 rkmpp-deb-scaffold 仓发布，且拆成 rkmpp-stack（栈）+ mpv-rkmpp（mpv 主程）
+# 两包，一个 release 内含 bookworm/deepin25/noble/resolute/trixie 全套 → 靠文件名 codename 精确取。
 case "${RELEASE}" in
 	noble)    TAGS="rkmpp-stack-v0.41.0-noble-arm64" ;;
 	trixie)   TAGS="rkmpp-stack-v0.41.0-2 rkmpp-stack-v0.41.0-1" ;;
-	resolute) TAGS="v2026.10.25-3@xiaobao1980/rkmpp-deb-scaffold rkmpp-stack-v0.41.0-resolute-arm64" ;;
+	resolute) TAGS="LATEST@xiaobao1980/rkmpp-deb-scaffold rkmpp-stack-v0.41.0-resolute-arm64" ;;
 	*)
 		echo "::notice::RELEASE=${RELEASE:-<空>} 没有对应的预编译包（noble/trixie/resolute 出过），rkmpp-mpv 将走源码编译；bookworm/jammy 的可行性见 README 的硬解组合矩阵"
 		exit 0
@@ -53,6 +55,16 @@ for ENTRY in ${TAGS}; do
 	TAG="${ENTRY%@*}"
 	REPO="${ENTRY#*@}"
 	[ "${REPO}" = "${TAG}" ] && REPO="${GH_REPO}"
+	# LATEST 哨兵：解析为该仓当前最新 release 的 tag（REST /releases/latest 已排除 draft/prerelease；
+	# 不用 gh release view --latest —— 部分 gh 版本无该 flag）
+	if [ "${TAG}" = "LATEST" ]; then
+		TAG="$(gh api "repos/${REPO}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+		if [ -z "${TAG}" ]; then
+			echo "::notice::${REPO} 取不到 latest release，尝试下一个 tag"
+			continue
+		fi
+		echo "解析 ${REPO} latest → ${TAG}"
+	fi
 	# scaffold 新链一个 tag 内含多发行版 deb、文件名带 codename → 先按本发行版精确匹配，
 	# 只拉对应那一枚（免把全套 5 个发行版 ~127MB 都拖下来）。老链一个 tag 一枚 deb、
 	# 文件名不带 codename → 精确匹配落空时退回宽 pattern。
