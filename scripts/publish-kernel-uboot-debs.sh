@@ -2,10 +2,14 @@
 # =============================================================================
 # publish-kernel-uboot-debs.sh — 把本次新编的 kernel/u-boot deb 发布到 GitHub Releases
 #
-# 配套 fetch-prebuilt-kernel-uboot.sh：镜像构建若兜底未命中、本次现编了内核/u-boot，
-#   就把 output/debs/ 里的成品发布成 kernel-<board>-<branch>-<date>-r<run> / uboot-... tag，
-#   供下次（build-wayland / build-x11 / 单板…）兜底复用。tag 命名与 build-kernel.yml /
-#   build-uboot.yml 完全一致，两个入口产出的 deb 可互相复用。
+# 配套 fetch-prebuilt-kernel-uboot.sh：镜像构建结束后，把 output/debs/ 里本次的 kernel/u-boot
+#   成品发布成 kernel-<board>-<branch>-<date>-r<run> / uboot-... tag，供下次（build-wayland /
+#   build-x11 / 单板…）兜底复用。tag 命名与 build-kernel.yml / build-uboot.yml 完全一致，可互相复用。
+#
+#   回传与否按【内容寻址】而非 fetch 的 hit/miss：兜底拉来的旧 deb 若哈希已随 build_ref 变化、本次
+#   其实重出过新 deb，用 hit/miss 当判据会漏发（见 run 52563612986 uboot 教训）。故对 kernel/uboot
+#   两类都跑，每类取「每包最新哈希一枚」，再比对该类最新 Release：哈希全同＝无新东西则跳过不空发，
+#   出现新哈希才发。同包名多哈希并存时只留 mtime 最新一枚（本次实际成品）。
 #
 #   发布采用「建空 release → sleep 20 → 逐轮核对补传 → 5 轮终验」，规避新建 release 的
 #   最终一致性窗口（404/422，见 commit 261278a / ac02fef）——绝不带资产 create、绝不整批 clobber。
@@ -38,7 +42,11 @@ if [ ! -d "${DEST_DIR}" ]; then echo "::warning::${DEST_DIR} 不存在，跳过�
 DATE_TAG="$(date -u +%Y%m%d)"
 
 # 收集某类 deb（reversioned 名平铺在 DEST_DIR，按包名前缀过滤）
-collect() { # $1=kind
+# 同一包（首个 '_' 前的基名，如 linux-u-boot-cm3588-nas-vendor / linux-image-vendor-rk35xx）
+# 若在 DEST_DIR 里存在多枚不同哈希（例如兜底拉来的旧哈希残留 + 本次新出的新哈希），
+# 只保留 mtime 最新的那枚——Armbian 现编/现取的成品写入总晚于 curl 下载的旧包，
+# 因此最新 mtime 即本次实际使用的构件，避免把被哈希门控淘汰的旧包也回传。
+collect() { # $1=kind → 输出每包基名最新一枚的完整路径
 	local prefixes p
 	case "$1" in
 		kernel) prefixes=(linux-image linux-dtb linux-headers linux-libc-dev) ;;
@@ -46,16 +54,21 @@ collect() { # $1=kind
 		*)      prefixes=() ;;
 	esac
 	for p in "${prefixes[@]}"; do
-		# 只收本类前缀的 deb；-maxdepth 1 避开其它子目录
-		find "${DEST_DIR}" -maxdepth 1 -type f -name "${p}-*.deb" 2>/dev/null
-	done
+		# -maxdepth 1 避开其它子目录；-printf 由 GNU find 提供（runner 为 Linux）
+		find "${DEST_DIR}" -maxdepth 1 -type f -name "${p}-*.deb" -printf '%T@\t%p\n' 2>/dev/null
+	done | sort -k1,1n | awk -F'\t' '
+		NF >= 2 {
+			n = $2; base = n; sub(/.*\//, "", base); sub(/_.*/, "", base)
+			latest[base] = n            # 同基名后者(mtime更大)覆盖前者
+		}
+		END { for (b in latest) print latest[b] }'
 }
 
 publish_group() { # $1=kind
 	local kind="$1" tag title notes f n sz
 	local -a ASSETS=()
 	local -a RAW=()
-	mapfile -t RAW < <(collect "${kind}" | awk 'NF && !seen[$0]++')
+	mapfile -t RAW < <(collect "${kind}")
 	for f in "${RAW[@]}"; do
 		[ -f "$f" ] || continue
 		sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
@@ -65,8 +78,26 @@ publish_group() { # $1=kind
 		ASSETS+=("$f")
 	done
 	if [ ${#ASSETS[@]} -eq 0 ]; then
-		echo "::notice::${kind} 本次没有可回传的 deb（可能已复用命中），跳过"
+		echo "::notice::${kind} 本次没有可回传的 deb，跳过"
 		return 0
+	fi
+
+	# 内容寻址去抖：若该类最新 Release 已含本次全部同名 deb（哈希未变＝无新东西），跳过不空发
+	local latest_have allpresent latest_tag
+	latest_tag="$(gh api "repos/${GH_REPO}/releases" --paginate \
+		--jq ".[].tag_name | select(startswith(\"${kind}-${BOARD}-${BRANCH}-\"))" 2>/dev/null | head -1)"
+	if [ -n "${latest_tag}" ]; then
+		latest_have="$(gh release view "${latest_tag}" --repo "${GH_REPO}" --json assets \
+			--jq '.assets[].name' 2>/dev/null || true)"
+		allpresent=1
+		for f in "${ASSETS[@]}"; do
+			n="$(basename "$f")"
+			printf '%s\n' "${latest_have}" | grep -Fxq "${n}" || { allpresent=0; break; }
+		done
+		if [ "${allpresent}" = "1" ]; then
+			echo "${kind} 本次 deb 哈希与最新 Release ${latest_tag} 完全一致，无需回传"
+			return 0
+		fi
 	fi
 
 	tag="${kind}-${BOARD}-${BRANCH}-${DATE_TAG}-r${RUN}"

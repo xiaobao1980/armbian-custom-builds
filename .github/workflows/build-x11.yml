@@ -751,22 +751,17 @@ jobs:
       # 喂给下次镜像构建或 build-kernel/build-uboot 的复用链。只发本次真编的那几类，
       # 命中（复用来的）的不重复发。发布走脚本里的「建空 release→逐轮核对补传→终验」防 404/422。
       - name: 回传新编 kernel/u-boot deb 到 Releases (供下次复用)
-        if: ${{ success() && inputs.publish_kernel_uboot_debs && (steps.kub-debs.outputs.kernel_deb == 'miss' || steps.kub-debs.outputs.uboot_deb == 'miss') }}
+        if: ${{ success() && inputs.publish_kernel_uboot_debs }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           IN_BOARD: ${{ steps.args.outputs.board }}
           IN_BRANCH: ${{ steps.args.outputs.branch }}
-          K_HIT: ${{ steps.kub-debs.outputs.kernel_deb }}
-          U_HIT: ${{ steps.kub-debs.outputs.uboot_deb }}
         run: |
           set -uo pipefail
-          KINDS=""
-          [ "${K_HIT}" = "miss" ] && KINDS="${KINDS} kernel"
-          [ "${U_HIT}" = "miss" ] && KINDS="${KINDS} uboot"
-          if [ -z "${KINDS// /}" ]; then echo "本次 kernel/u-boot 均命中，无需回传"; exit 0; fi
-          # shellcheck disable=SC2086
-          bash scripts/publish-kernel-uboot-debs.sh "${IN_BOARD}" "${IN_BRANCH}" ${KINDS}
+          # 不再看兜底 hit/miss：兜底命中的旧 deb 若哈希已随 build_ref 变化，本次其实重出过新 deb，
+          # 用 hit/miss 当判据会漏发。改由脚本按 output/debs 里各类「最新哈希 deb」内容寻址决定是否回传。
+          bash scripts/publish-kernel-uboot-debs.sh "${IN_BOARD}" "${IN_BRANCH}"
 
       - name: 保存 rootfs 为新历史基线
         if: ${{ success() && inputs.save_cache && steps.cache-payload.outputs.rootfs == 'yes' && steps.rootfs-cache.outputs.cache-matched-key == '' }}
