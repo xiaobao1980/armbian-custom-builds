@@ -37,7 +37,7 @@ common/extensions/
 │                          # （CI 用 userpatches/.default-user.env 文件传凭据，见下）
 ├── desktop-dm.sh          # 公共扩展：补 display-manager.service（chroot 里 gdm 缺这个 Alias
 │                          #   → 烧卡停在文字控制台，187 实测；幂等，非桌面镜像自动跳过）
-├── bluetooth-autoconnect.sh # 开机自动回连 A2DP/HFP 蓝牙音频（BlueZ 默认不主动连，188 板冷启动实测）；回连后自动把默认 sink 钉回音箱 + 随装 WirePlumber A2DP 钉档 conf，禁 HFP 自动切换（h96-m9 CM510 实测，2026-12-28）
+├── bluetooth-autoconnect.sh # 开机自动回连 A2DP/HFP 蓝牙音频（BlueZ 默认不主动连，188 板冷启动实测）；回连后自动把默认 sink 钉回音箱 + 随装 WirePlumber A2DP 钉档 conf（禁 HFP 自动切换）与蓝牙软件音量 conf（关 hw-volume 记账，音量滑块才有听感）（h96-m9 CM510 实测，2026-12-29）
 ├── ntp-boot-sync.sh       # 开机强制 NTP 校时（无 RTC 电池的板子上电时间归零，渐进同步不够）
 ├── cn-timezone.sh         # 出厂中国时区（默认 Asia/Shanghai，可用 CN_TZ 覆盖；不挑板/不挑桌面/
                            #   不限 vendor 内核，补上中文桌面扩展够不着的无头与 minimal 镜像）

@@ -64,11 +64,31 @@
 #      WirePlumber conf.d：禁 autoswitch-to-headset-profile + A2DP profile 优先级
 #      钉档（sbc_xq → sbc → headset-head-unit 兜底）。仅在镜像装有 wireplumber 时写入。
 #
+#  第六个坑（同板，2026-12-29 实测）：A2DP 立体声连上了，但**面板/守护调蓝牙
+#      输出音量不起作用**（0.8→0.15 全程一样响），而同板 3.5mm 音量滑块正常。
+#      根因是 PipeWire bluez5 后端默认 `bluez5.enable-hw-volume = true`：它把音量
+#      当成"设备音量"记账、通过 AVRCP 绝对音量下发，不做逐样本软件增益；而 CM510
+#      这类音箱虽在 AVRCP 里声称支持绝对音量（UUID 110c 做 TG）却根本不执行，
+#      于是软件侧改了、扬声器实际输出纹丝不动（设 0 会走静音分支所以"无声"，
+#      中间值全按满量程推给设备 → 听感无区别）。判据即"设 0 有声断、中间值无感"。
+#      注意：这个键**不是** PipeWire 模块参数，在 pipewire.conf.d 里对
+#      libpipewire-module-bluez5 写 args 不仅无效，还会因该 .so 在 1.6 已不存在
+#      （bluez5 后端整体移入 SPA 插件 libspa-bluez5.so）而让 pipewire 报
+#      `could not load mandatory module` 直接起不来——实测把整套桌面音频栈干挂过；
+#      唯一有效挂载点是 WirePlumber 的 bluez 监控 —— 它用
+#      `Conf.get_section_as_properties("monitor.bluez.properties")` 建 SpaDevice，
+#      故须写进 /etc/wireplumber/wireplumber.conf.d：`monitor.bluez.properties = {
+#      bluez5.enable-hw-volume = false }`。关掉后音量改回纯软件增益，全量程线性生效。
+#      仅在镜像装有 wireplumber 时随本扩展写入（与 51-bluez-a2dp.conf 同段同判据）。
+#
 #  h96-m9 复验（2026-12-28，GNOME Wayland）：
 #    - 冷启动约 45s 守护自动回连（首轮 `br-connection-unknown` 失败属预期，
 #      20s 轮询后续轮成功），codec=sbc 无 CVSD；
 #    - journal 见「已自动回连 → sudo -u 桌面用户钉默认」完整链路；
 #    - 全程零人工干预：mpv 立体声流 output_FL > HUAWEI CM510:playback_FL。
+#    - 2026-12-29 加装 51-bluez-sw-volume.conf 后复验：GNOME 面板拖滑条有听感、
+#      10s 正弦播放中 wpctl set-volume 0.8→0.15→0.8→0.35→0.8 呈"响→轻→响→中→响"，
+#      且 codec=sbc 立体声（非 headset 单声道）。
 # =============================================================================
 
 function post_armbian_repo_customize_image__bluetooth_autoconnect() {
@@ -218,6 +238,20 @@ device.profile.priority.rules = [
 ]
 BTA2DPCONF
 		chmod 644 "${wpconf}/51-bluez-a2dp.conf"
+
+		# 蓝牙软件音量（第六坑）：关 bluez5 硬件音量记账，音量改动变回软件增益。
+		# 必须写在 WirePlumber 的 monitor.bluez.properties 节（bluez.lua 建 SpaDevice
+		# 时读取）；写进 pipewire.conf.d 会让 pipewire 因加载不到模块直接起不来。
+		cat >"${wpconf}/51-bluez-sw-volume.conf" <<'BTSWVOLUMECONF'
+# 蓝牙软件音量（bluetooth-autoconnect 扩展随装）：
+# PipeWire 1.6 的 bluez5 后端默认把蓝牙音量当设备(AVRCP)音量记账，不做软件增益；
+# 遇声称支持 AVRCP 绝对音量却不执行的音箱（如华为 CM510），表现是调音量无听感。
+# 关掉后全量程走软件增益，与 3.5mm 行为一致。
+monitor.bluez.properties = {
+  bluez5.enable-hw-volume = false
+}
+BTSWVOLUMECONF
+		chmod 644 "${wpconf}/51-bluez-sw-volume.conf"
 	fi
 
 	cat >"${unitdir}/rk-bluetooth-autoconnect.service" <<'BTAUTOUNIT'
@@ -256,11 +290,14 @@ BTAUTOCONF
 		chmod 644 "${SDCARD}/etc/rk-bluetooth-autoconnect.conf"
 	fi
 
-	# 落地终验：脚本可执行、unit 存在、enable 链接指向正确、钉默认脚本就位
+	# 落地终验：脚本可执行、unit 存在、enable 链接指向正确、钉默认脚本就位、
+	# wireplumber 在场时两份 conf.d（A2DP 钉档 + 软件音量）都已写出
 	if [[ -x "${bindir}/rk-bluetooth-autoconnect.sh" ]] &&
 		[[ -x "${libdir}/rk-bt-setdefault.sh" ]] &&
 		[[ -f "${unitdir}/rk-bluetooth-autoconnect.service" ]] &&
 		[[ -L "${wantsdir}/rk-bluetooth-autoconnect.service" ]] &&
+		[[ ! -d "${SDCARD}/usr/share/wireplumber" ||
+			( -f "${wpconf}/51-bluez-a2dp.conf" && -f "${wpconf}/51-bluez-sw-volume.conf" ) ]] &&
 		bash -n "${bindir}/rk-bluetooth-autoconnect.sh"; then
 		display_alert "Extension: ${EXTENSION}" "蓝牙自动回连守护已装并 enable（开机自启，回连后自动钉默认 sink）" "info"
 	else
