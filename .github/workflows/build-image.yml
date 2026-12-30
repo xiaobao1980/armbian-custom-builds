@@ -1,4 +1,5 @@
 name: Build Armbian Image (单板)
+run-name: "单板 · ${{ inputs.board }} · ${{ inputs.edition }}"
 
 on:
   workflow_dispatch:

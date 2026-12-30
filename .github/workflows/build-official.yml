@@ -1,4 +1,5 @@
 name: Build Armbian Official (最小定制)
+run-name: "官方最小定制 · ${{ inputs.board }} · ${{ inputs.system_type }}"
 
 # =============================================================================
 #  这个 workflow 干什么

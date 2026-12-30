@@ -1,4 +1,5 @@
 name: Build Armbian Image (Wayland 定制版)
+run-name: "Wayland 定制版 · ${{ inputs.board }} · ${{ inputs.desktop_environment }}"
 
 # =============================================================================
 #  Wayland 定制版 —— 与 build-image.yml（标准版）、build-x11.yml（X11 定制版）并存

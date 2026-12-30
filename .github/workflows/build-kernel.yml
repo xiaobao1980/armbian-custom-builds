@@ -1,4 +1,5 @@
 name: Build Kernel .deb (板卡 / 内核分支可选)
+run-name: "内核 deb · ${{ inputs.boards || '全部' }}"
 
 # 只编内核并产出 .deb，不做 rootfs、不出镜像。用途有两个：
 #   1. 板子上 `dpkg -i` 直接升内核，不用重刷镜像（镜像里的 /boot 与 modules 本就是这些 deb 装进去的）。

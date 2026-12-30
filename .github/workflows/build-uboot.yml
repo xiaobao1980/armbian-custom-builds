@@ -1,4 +1,5 @@
 name: Build u-boot .deb (板卡可选)
+run-name: "u-boot deb · ${{ inputs.boards || '全部' }}"
 
 # 只编 u-boot 并产出 linux-u-boot-<BOARD>-<BRANCH> 的 .deb，不做内核、不做 rootfs、不出镜像。
 # 用途：改了 userpatches/u-boot 的补丁 / BOOTCONFIG / ATF 组合后，直接在板上装包重刷引导，

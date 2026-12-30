@@ -1,4 +1,5 @@
 name: Build All Boards (矩阵)
+run-name: "全板卡矩阵 · ${{ inputs.boards || '全部' }}"
 
 on:
   workflow_dispatch:

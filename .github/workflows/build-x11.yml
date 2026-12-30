@@ -1,4 +1,5 @@
 name: Build Armbian Image (X11 定制版)
+run-name: "X11 定制版 · ${{ inputs.board }} · ${{ inputs.desktop_environment }}"
 
 # =============================================================================
 #  X11 定制版 —— 与 build-image.yml（标准版）并存，互不影响
