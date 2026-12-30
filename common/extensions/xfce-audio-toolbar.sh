@@ -76,11 +76,14 @@ panel="$(xfconf-query -c "$CHAN" -p /panels 2>/dev/null \
 	| sed -n 's/^[[:space:]]*\([0-9]\{1,\}\)[[:space:]]*$/\1/p' | head -1)"
 panel="${panel:-1}"
 
-# 插件类型存在 /plugins/plugin-N 的「值」本身(不是子键),按此判断是否已挂过
-pid=""
-for id in $(xfconf-query -c "$CHAN" -p "/panels/panel-$panel/plugin-ids" 2>/dev/null \
-	| sed -n 's/^[[:space:]]*\([0-9]\{1,\}\)[[:space:]]*$/\1/p'); do
-	[ "$(xfconf-query -c "$CHAN" -p "/plugins/plugin-$id" 2>/dev/null)" = "pulseaudio" ] && { pid="$id"; break; }
+# 读现有 plugin-ids(纯数字行),判断是否已挂 pulseaudio、systray 在哪
+ids="$(xfconf-query -c "$CHAN" -p "/panels/panel-$panel/plugin-ids" 2>/dev/null \
+	| sed -n 's/^[[:space:]]*\([0-9]\{1,\}\)[[:space:]]*$/\1/p')"
+pid=""; systray=""
+for id in $ids; do
+	t="$(xfconf-query -c "$CHAN" -p "/plugins/plugin-$id" 2>/dev/null)"
+	[ "$t" = "pulseaudio" ] && pid="$id"
+	[ "$t" = "systray" ] && systray="$id"
 done
 
 if [ -z "$pid" ]; then
@@ -89,8 +92,18 @@ if [ -z "$pid" ]; then
 		| grep -oE '[0-9]+' | sort -n | tail -1)"
 	pid="$(( ${maxid:-0} + 1 ))"
 	xfconf-query -c "$CHAN" -p "/plugins/plugin-$pid" -s pulseaudio -t string --create 2>/dev/null
-	# 追加到面板末尾(右上角,音量图标放最边上是常规位置)
-	xfconf-query -c "$CHAN" -p "/panels/panel-$panel/plugin-ids" -t int -a -s "$pid" 2>/dev/null
+	# 音量插在 systray 之前(没有 systray 就放末尾),再整体写回 plugin-ids。
+	# 关键:xfconf-query 的 -a 是 --force-array(强制成数组)不是 append!单值 -s
+	# 会覆盖整个数组、抹掉其它 applet(板子实测踩过)。要「追加」只能拼出完整
+	# 元素列表,每个元素配一组 -t int -s,一次覆盖成完整数组。
+	newids=""; inserted=0
+	for id in $ids; do
+		[ -n "$systray" ] && [ "$id" = "$systray" ] && [ "$inserted" = 0 ] && { newids="$newids $pid"; inserted=1; }
+		newids="$newids $id"
+	done
+	[ "$inserted" = 0 ] && newids="$newids $pid"
+	argw=(); for v in $newids; do argw+=(-t int -s "$v"); done
+	[ ${#argw[@]} -gt 0 ] && xfconf-query -c "$CHAN" -p "/panels/panel-$panel/plugin-ids" -n -a "${argw[@]}" 2>/dev/null
 fi
 
 # 无论新旧都补齐(幂等):mixer 走 pavucontrol、开多媒体键
