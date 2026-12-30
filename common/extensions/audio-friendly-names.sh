@@ -46,6 +46,11 @@
 #      没有声卡，写死卡号/卡名换板就废），内容没变化就不回写、不动 udev。
 #      顺带补装 libcanberra-pulse：桌面「声音」面板的扬声器测试与系统提示音走
 #      libcanberra，只带 ALSA 后端时会被 PipeWire 独占声卡挡成静默失败（详见函数内注释）。
+#      另对「双工 codec」声卡生成 /etc/wireplumber/wireplumber.conf.d/52-rk-audio-profile.conf，
+#      用 WirePlumber 原生的 device.profile.priority.rules 把 profile 钉在
+#      output:stereo-fallback+input:stereo-fallback（次选 output:stereo-fallback）。该 section 在
+#      conf.d overlay 里按数组追加，与 bluetooth-autoconnect 的 51-bluez-a2dp.conf 共存不互盖；
+#      仅 0.5 json 分支下发（0.4 无 find-preferred-profile.lua，且历史实测 profile 未回归）。
 #
 #  做法（无桌面镜像 BUILD_DESKTOP=no）：
 #      装 /usr/local/bin/audio-switch（参考 openEuler rk3576 的同名工具改写）：
@@ -66,6 +71,10 @@
 #      所以查这类反馈先看 wpctl / pw-dump 的 Sink 名单再下结论，别照名字判。
 #      另注：PipeWire 把某张卡判成只剩采集节点时，看 pw-dump 该 Device 的
 #      EnumProfile 里 output 那档 available 是不是 "no"（插孔检测导致），这才是真缺出口。
+#      2026-12-30 在 234 板 cm3588-nas（trixie/WirePlumber 0.5）复现「无 3.5」即属此类：
+#      rt5616 活动 profile 被选成 input:stereo-fallback（prio 仅 51），只剩 Source 无 Sink；
+#      硬件/codec/混音/开机通路全正常，aplay -D plughw:1,0 可播。上面的 52-rk-audio-profile.conf
+#      用 profile 名硬钉双工（find-preferred 不校验 available）正是针对这一退化，装机后根治。
 #
 #  可移植性：只依赖 udevadm + systemd；桌面侧按 WirePlumber 实际版本选语法，
 #      没装 WirePlumber（纯 PulseAudio / 纯 ALSA）时只落 udev 规则，不报错。
@@ -110,6 +119,7 @@ set -u
 UDEV_RULES=/etc/udev/rules.d/90-rk-audio-names.rules
 LUA_CONF=/etc/wireplumber/main.lua.d/51-rk-audio-names.lua
 JSON_CONF=/etc/wireplumber/wireplumber.conf.d/51-rk-audio-names.conf
+PROFILE_CONF=/etc/wireplumber/wireplumber.conf.d/52-rk-audio-profile.conf
 WAIT_CARD=${WAIT_CARD:-15}
 
 log() {
@@ -152,13 +162,25 @@ friendly_name() {
 	esac
 }
 
+# 双工 codec（同时具备耳机输出与麦克风输入）判定，与 friendly_name 里
+# 「3.5mm 耳机输出/麦克风输入」那组关键字保持一致；ht5010（仅输出）、
+# ms4344（dummy 占位无声）、纯采集卡（hdmiin/es7243/linein）都不在内。
+is_dual_codec() {
+	case "$1" in
+		*rt5616*|*es8388*|*es8328*|*es8316*|*es8323*) return 0 ;;
+		*rk809*|*rk817*|*rk816*)                     return 0 ;;
+		*codec*|*headphone*)                         return 0 ;;
+		*)                                           return 1 ;;
+	esac
+}
+
 # 声卡由内核驱动注册，可能晚于本服务；最多等 WAIT_CARD 秒
 for _ in $(seq 1 "$WAIT_CARD"); do
 	[ -n "$(ls -d /sys/class/sound/card[0-9]* 2>/dev/null)" ] && break
 	sleep 1
 done
 
-UDEV_LINES=(); LUA_RULES=(); JSON_RULES=(); found=0
+UDEV_LINES=(); LUA_RULES=(); JSON_RULES=(); PROFILE_RULES=(); found=0
 for card in /sys/class/sound/card[0-9]*; do
 	[ -e "$card" ] || continue
 	idpath=$(udevadm info --query=property --path="$card" 2>/dev/null | sed -n 's/^ID_PATH=//p')
@@ -178,6 +200,13 @@ for card in /sys/class/sound/card[0-9]*; do
 	# WirePlumber 0.5：数组追加语义；正则带 ~ 前缀，用 [.] 不用 \.
 	JSON_RULES+=("  { matches = [ { device.name = \"alsa_card.$idpath\" } ] actions = { update-props = { device.description = \"$desc\" } } }")
 	JSON_RULES+=("  { matches = [ { node.name = \"~alsa_(output|input)[.]$idpath[.].*\" } ] actions = { update-props = { node.description = \"$desc\" } } }")
+
+	# 3.5mm 双工 codec：钉在「含输出」的 profile。find-preferred-profile.lua 按 profile
+	# 名精确匹配且不校验 available，即便插孔检测把 output 判成 no 也强制双工，杜绝退化到
+	# input:stereo-fallback 导致「设置→声音」里看不到 3.5 出口。
+	if is_dual_codec "$idpath"; then
+		PROFILE_RULES+=("  { matches = [ { device.name = \"alsa_card.$idpath\" } ] actions = { update-props = { priorities = [ \"output:stereo-fallback+input:stereo-fallback\", \"output:stereo-fallback\" ] } } }")
+	fi
 done
 
 if [ "$found" != 1 ]; then
@@ -230,6 +259,17 @@ case "$flavor" in
 			printf '%s\n' "${JSON_RULES[@]}"
 			echo "]"
 		} | write_if_changed "$JSON_CONF" && changed=1
+		# 3.5mm 双工 codec 固定含输出 profile：独立文件、独立 section。依赖 conf.d overlay
+		# 对数组键的追加语义，与 bluetooth-autoconnect 的 51-bluez-a2dp.conf（同用
+		# device.profile.priority.rules）互不覆盖。
+		if [ ${#PROFILE_RULES[@]} -gt 0 ]; then
+			{
+				echo "# 由 rk-audio-names 生成：3.5mm 双工 codec 固定在含输出的 profile（WirePlumber 0.5）"
+				echo "device.profile.priority.rules = ["
+				printf '%s\n' "${PROFILE_RULES[@]}"
+				echo "]"
+			} | write_if_changed "$PROFILE_CONF" && changed=1
+		fi
 		;;
 	*)
 		log "未检测到 WirePlumber（纯 PulseAudio / 纯 ALSA），只落 udev 规则"
