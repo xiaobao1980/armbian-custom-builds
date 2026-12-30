@@ -453,6 +453,9 @@ jobs:
           # 只写 udev 的 SOUND_DESCRIPTION 对 PipeWire 无效（它不读该属性），
           # 扩展按 WirePlumber 实际版本落 0.4 Lua / 0.5 SPA-JSON 规则（111 板实测）。
           add_ext audio-friendly-names
+          # XFCE 顶部面板默认挂「音量 + 一键切输出」applet：xfce4-pulseaudio-plugin 0.4.9
+          # 右键 Output 子菜单即可切 3.5/HDMI/DP，无需 pasystray 第二个图标。仅 DE=xfce 启用。
+          [ "${DE_FINAL}" = "xfce" ] && add_ext xfce-audio-toolbar
 
           # ---- 5. 压缩格式 ----
           case "${IN_COMPRESS}" in
