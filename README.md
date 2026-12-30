@@ -62,7 +62,8 @@ common/extensions/
                                        # （职责迁至 armbian-configng），本仓不再引用
 
 docs/
-└── Debian_X11_RKMPP_MPV_Guide.md   # RKMPP+mpv 完整原理/手册（扩展的上游参考）
+├── Debian_X11_RKMPP_MPV_Guide.md   # RKMPP+mpv 完整原理/手册（扩展的上游参考）
+└── cm3588-nas-hdmi-audio-guide.md  # CM3588 NAS Kit HDMI/音频完整指南（物理座↔连接器↔8K 映射、排查法、profile 固化配置）
 
 scripts/
 ├── sync-board-to-build.sh          # 只把选中板卡的 config/patch/userpatches + common/extensions 投放进 build 树
@@ -395,6 +396,8 @@ sudo audio-switch test     # 播 3 秒 1kHz 测试音（需要 mpv 或 speaker-t
 
 > ⚠️ `3.5` 目标**故意不含 `ms4344`**：am60-sa12 的 ms4344 那路在 DTS 里是 `rockchip,dummy-codec` 占位，
 > 声卡注册、PCM 也在，但不会真出声 —— 放进候选会让人切过去一片安静还以为切成功了。`list` 里仍显示其真实状态。
+
+> 📄 PipeWire 侧的 profile 固化（3.5mm 不再退化成"仅输入"、HDMI/DP 三路常驻）与 **CM3588 NAS Kit 物理 HDMI 座 ↔ 连接器 ↔ 8K/4K 映射、排查法、完整配置**，见 [`docs/cm3588-nas-hdmi-audio-guide.md`](docs/cm3588-nas-hdmi-audio-guide.md)。
 
 ## 本地编译
 
