@@ -173,6 +173,18 @@ on:
         required: false
         default: true
 
+      reuse_kernel_uboot_debs:
+        description: "reuse 模式下先查本仓 Releases 里 build-kernel/build-uboot 或镜像构建发过的同板同分支 deb, 命中即跳过内核/u-boot 编译 (在 Actions 缓存之上再加一层跨 workflow 兜底)"
+        type: boolean
+        required: false
+        default: true
+
+      publish_kernel_uboot_debs:
+        description: "构建结束时按内容寻址把本次 kernel/u-boot deb 回传发布到 Releases (kernel-<板>-<分支>-* / uboot-... tag), 哈希与最新 Release 相同则跳过不空发, 供下次复用"
+        type: boolean
+        required: false
+        default: true
+
       publish_release:
         description: "构建成功后发布到 GitHub Releases"
         type: boolean
@@ -643,6 +655,21 @@ jobs:
           最终参数: ${S_ARGS}
           EOF
 
+      - name: 兜底拉取历史 kernel/u-boot deb (命中即免编译)
+        id: kub-debs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          IN_ARGS: ${{ steps.args.outputs.args }}
+          IN_MODE: ${{ inputs.kernel_uboot_mode }}
+          IN_REUSE_ON: ${{ inputs.reuse_kernel_uboot_debs }}
+        run: |
+          set -uo pipefail
+          # board/branch 从统一的 args 串解析 (BOARD= BRANCH= 由 args 步组装)
+          B="$(printf '%s\n' "${IN_ARGS}" | tr ' ' '\n' | sed -n 's/^BOARD=//p')"
+          R="$(printf '%s\n' "${IN_ARGS}" | tr ' ' '\n' | sed -n 's/^BRANCH=//p')"
+          bash scripts/fetch-prebuilt-kernel-uboot.sh "${B}" "${R}" "${IN_MODE}" "${IN_REUSE_ON}"
+
       - name: 编译镜像
         env:
           RK_STRICT_ARGS: ${{ inputs.kernel_uboot_mode == 'fresh-strict' && 'ARTIFACT_IGNORE_CACHE=yes' || '' }}
@@ -689,6 +716,19 @@ jobs:
         with:
           path: armbian-build/output/debs
           key: ${{ steps.cache-key.outputs.debs_save }}
+
+      - name: 回传新编 kernel/u-boot deb 到 Releases (供下次复用)
+        if: ${{ success() && inputs.publish_kernel_uboot_debs }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          IN_ARGS: ${{ steps.args.outputs.args }}
+        run: |
+          set -uo pipefail
+          B="$(printf '%s\n' "${IN_ARGS}" | tr ' ' '\n' | sed -n 's/^BOARD=//p')"
+          R="$(printf '%s\n' "${IN_ARGS}" | tr ' ' '\n' | sed -n 's/^BRANCH=//p')"
+          # 内容寻址：kernel/uboot 两类都跑，脚本按 output/debs 最新哈希比对 Release 决定是否回传
+          bash scripts/publish-kernel-uboot-debs.sh "${B}" "${R}"
 
       - name: 保存 rootfs 为新历史基线
         if: ${{ success() && inputs.save_cache && steps.cache-payload.outputs.rootfs == 'yes' && steps.rootfs-cache.outputs.cache-matched-key == '' }}
