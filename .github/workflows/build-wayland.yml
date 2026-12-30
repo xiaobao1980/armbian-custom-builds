@@ -56,6 +56,18 @@ on:
           - resolute
           - forky
 
+      kernel_branch:
+        description: "内核分支 (vendor=厂商 BSP / current / edge / legacy; default=用板卡 build.env 默认)"
+        type: choice
+        required: false
+        default: default
+        options:
+          - default
+          - vendor
+          - current
+          - edge
+          - legacy
+
       desktop_environment:
         description: "Wayland 桌面环境"
         type: choice
@@ -280,6 +292,7 @@ jobs:
           IN_REL: ${{ inputs.release }}
           IN_DE: ${{ inputs.desktop_environment }}
           IN_TIER: ${{ inputs.desktop_tier }}
+          IN_KB: ${{ inputs.kernel_branch }}
           IN_REF: ${{ inputs.build_ref }}
           IN_TAG: ${{ inputs.cache_tag }}
           KU_HASH: ${{ hashFiles(format('boards/{0}/userpatches/kernel/**', inputs.board), format('boards/{0}/userpatches/u-boot/**', inputs.board), format('boards/{0}/config/**', inputs.board), format('boards/{0}/build.env', inputs.board)) }}
@@ -290,7 +303,7 @@ jobs:
             || { echo "::error::cache_tag 只能是构建 run number (纯数字), 收到 '${IN_TAG}'"; exit 1; }
           REF="${IN_REF//\//_}"
           PREFIX="armbian-wayland"
-          DEBS_BASE="${PREFIX}-debs-${IN_BOARD}-${IN_REL}-${IN_DE}-${REF}-${KU_HASH}-v2"
+          DEBS_BASE="${PREFIX}-debs-${IN_BOARD}-${IN_REL}-${IN_DE}-${IN_KB}-${REF}-${KU_HASH}-v2"
           ROOTFS_BASE="${PREFIX}-rootfs-${IN_BOARD}-${IN_REL}-${IN_DE}-${IN_TIER}-${REF}-${ROOTFS_HASH}-v2"
           SUFFIX="r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}"
           if [ -n "${IN_TAG}" ]; then
@@ -375,6 +388,7 @@ jobs:
           IN_REL: ${{ inputs.release }}
           IN_DE: ${{ inputs.desktop_environment }}
           IN_TIER: ${{ inputs.desktop_tier }}
+          IN_KB: ${{ inputs.kernel_branch }}
           IN_USER: ${{ inputs.user_name }}
           IN_UPASS: ${{ inputs.user_password }}
           IN_RPASS: ${{ inputs.root_password }}
@@ -417,7 +431,7 @@ jobs:
           REL_FINAL="$(pick "${RELEASE}" "${IN_REL}")"
           DE_FINAL="${IN_DE}"
           TIER_FINAL="${IN_TIER}"
-          BRANCH_FINAL="${BRANCH}"
+          BRANCH_FINAL="$(pick "${BRANCH}" "${IN_KB}")"
 
           # Wayland 版：chromium-rkmpp + rkmpp-mpv（同一份 mpv 二进制同时带 x11/wayland
           # 后端，rkmpp 在 Wayland 下同样生效；扩展内部按 RKMPP_MPV_SESSION=wayland
