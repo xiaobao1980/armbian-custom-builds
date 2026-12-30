@@ -174,6 +174,22 @@ is_dual_codec() {
 	esac
 }
 
+# 纯数字输出口（HDMI / DP / eDP / S-PDIF）判定：与 friendly_name 里各条「音频输出」
+# 分支对齐，但排除 HDMI-IN 采集卡（*hdmiin* 等）。用于把这些口的 profile 钉在
+# output:stereo-fallback，杜绝 WirePlumber 把空闲的 hdmi1/dp0 自动落到 off ——
+# cm3588-nas 实测：重启后 hdmi1 掉 off、默认又跑到没插线的 hdmi0，用户对着空的
+# 分离器口怎么切都无声（2026-12-30）。
+is_digital_out() {
+	case "$1" in
+		*hdmiin*|*hdmirx*|*hdmi-rx*|*hdmi_rx*) return 1 ;;
+		*hdmi*)                                return 0 ;;
+		*it6621*)                              return 0 ;;
+		*dp0*|*dp1*|*dp2*|*usbdp*|*edp*)       return 0 ;;
+		*spdif*)                               return 0 ;;
+		*)                                     return 1 ;;
+	esac
+}
+
 # 声卡由内核驱动注册，可能晚于本服务；最多等 WAIT_CARD 秒
 for _ in $(seq 1 "$WAIT_CARD"); do
 	[ -n "$(ls -d /sys/class/sound/card[0-9]* 2>/dev/null)" ] && break
@@ -207,6 +223,46 @@ for card in /sys/class/sound/card[0-9]*; do
 	if is_dual_codec "$idpath"; then
 		PROFILE_RULES+=("  { matches = [ { device.name = \"alsa_card.$idpath\" } ] actions = { update-props = { priorities = [ \"output:stereo-fallback+input:stereo-fallback\", \"output:stereo-fallback\" ] } } }")
 	fi
+
+	# HDMI / DP / eDP / S-PDIF：钉在 output:stereo-fallback，让每路数字出口开机即常驻
+	# 一个 Sink，WirePlumber 不会再把它掉成 off。仅固定 profile，不主动改默认设备
+	# （默认仍由系统按插拔选择），避免越权把用户正在用的口顶掉。
+	if is_digital_out "$idpath"; then
+		PROFILE_RULES+=("  { matches = [ { device.name = \"alsa_card.$idpath\" } ] actions = { update-props = { priorities = [ \"output:stereo-fallback\" ] } } }")
+	fi
+done
+
+# —— USB 声卡（扩展坞自带 DAC、USB 耳机/声卡等）——
+# 关键：USB 声卡在 PipeWire 里的设备名不是 alsa_card.<ID_PATH>，而是
+# alsa_card.usb-<厂商ID>_<型号>-<n>（cm3588-nas 2026-12-30 实测节点名
+# alsa_output.usb-0c76_USB_PnP_Audio_Device-00.analog-stereo，厂商 ID 0c76=JMTek）。
+# 所以主循环那套 alsa_card.$idpath 规则对 USB 卡完全不命中，这里改按「厂商 ID 前缀」
+# 正则匹配；型号只进描述文字、不进正则，免得空格/特殊字符把规则搞崩。
+# 描述取 udev 的 ID_MODEL（热插拔的 udev SOUND_DESCRIPTION 也顺带落上，PulseAudio 读得到）。
+for card in /sys/class/sound/card[0-9]*; do
+	[ -e "$card" ] || continue
+	props=$(udevadm info --query=property --path="$card" -a 2>/dev/null)
+	bus=$(printf '%s\n' "$props" | sed -n 's/^ID_BUS=//p' | head -1)
+	vid=$(printf '%s\n' "$props" | sed -n 's/^ID_VENDOR_ID=//p' | head -1 | tr 'A-F' 'a-f')
+	[ "$bus" = "usb" ] || continue
+	[ -n "$vid" ] || continue
+	model=$(printf '%s\n' "$props" | sed -n 's/^ID_MODEL=//p' | head -1)
+	[ -n "$model" ] || model="USB 音频设备"
+	# 去掉会破坏 udev/JSON 引号结构的字符（引号、反斜杠、换行）
+	model=$(printf '%s' "$model" | tr -d '"\\\n\r')
+	desc="USB 音频：$model"
+	idpath=$(printf '%s\n' "$props" | sed -n 's/^ID_PATH=//p' | head -1)
+	found=1
+	log "  $(basename "$card") USB(vid=$vid) → $desc"
+
+	# udev 侧：有 ID_PATH 就按 sound 子系统命中（PulseAudio / aplay 友好名）
+	[ -n "$idpath" ] && UDEV_LINES+=("SUBSYSTEM==\"sound\", ENV{ID_PATH}==\"$idpath\", ENV{SOUND_DESCRIPTION}=\"$desc\"")
+
+	# WirePlumber 0.5：按 alsa_card.usb-<vid> 前缀匹配整张 USB 卡及其 node
+	JSON_RULES+=("  { matches = [ { device.name = \"~alsa_card[.]usb-${vid}.*\" } ] actions = { update-props = { device.description = \"$desc\" } } }")
+	JSON_RULES+=("  { matches = [ { node.name = \"~alsa_(output|input)[.]usb-${vid}.*\" } ] actions = { update-props = { node.description = \"$desc\" } } }")
+	# WirePlumber 0.4（Lua）同义规则
+	LUA_RULES+=("table.insert(alsa_monitor.rules, { matches = { { { \"device.name\", \"matches\", \"alsa_card.usb-${vid}*\" } } }, apply_properties = { [\"device.description\"] = \"$desc\" } })")
 done
 
 if [ "$found" != 1 ]; then
@@ -264,7 +320,7 @@ case "$flavor" in
 		# device.profile.priority.rules）互不覆盖。
 		if [ ${#PROFILE_RULES[@]} -gt 0 ]; then
 			{
-				echo "# 由 rk-audio-names 生成：3.5mm 双工 codec 固定在含输出的 profile（WirePlumber 0.5）"
+				echo "# 由 rk-audio-names 生成：3.5mm 双工 codec 与 HDMI/DP 数字口固定在含输出的 profile（WirePlumber 0.5）"
 				echo "device.profile.priority.rules = ["
 				printf '%s\n' "${PROFILE_RULES[@]}"
 				echo "]"
